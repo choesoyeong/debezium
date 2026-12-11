@@ -27,6 +27,7 @@ import org.apache.kafka.connect.errors.DataException;
 import org.hibernate.JDBCException;
 import org.hibernate.SharedSessionContract;
 import org.hibernate.Transaction;
+import org.hibernate.exception.LockAcquisitionException;
 import org.hibernate.jdbc.Work;
 import org.hibernate.query.NativeQuery;
 import org.slf4j.Logger;
@@ -63,6 +64,7 @@ public class DefaultRecordWriter implements RecordWriter {
     private final int flushMaxRetries;
     private final Duration flushRetryDelay;
     private final SinkProgressListener progressListener;
+    private final Map<CollectionId, TableDescriptor> tablesRegistry = new LinkedHashMap<>();
 
     protected DefaultRecordWriter(SharedSessionContract session, QueryBinderResolver queryBinderResolver,
                                   JdbcSinkConnectorConfig config, DatabaseDialect dialect, SinkProgressListener progressListener) {
@@ -160,7 +162,7 @@ public class DefaultRecordWriter implements RecordWriter {
         }
         progressListener().tableCreated();
 
-        return readTable(collectionId);
+        return readTableWithLockConflictRetries(collectionId);
     }
 
     private boolean hasTable(CollectionId collectionId) {
@@ -168,15 +170,23 @@ public class DefaultRecordWriter implements RecordWriter {
                 () -> session.doReturningWork((connection) -> dialect.tableExists(connection, collectionId)));
     }
 
-    private TableDescriptor alterTableIfNeeded(CollectionId collectionId, JdbcSinkRecord record) throws SQLException {
-        LOGGER.debug("Attempting to alter table '{}'.", collectionId.toFullIdentiferString());
+    private TableDescriptor readTableWithLockConflictRetries(CollectionId collectionId) throws SQLException {
+        return executeWithLockConflictRetries("read table '" + collectionId.toFullIdentiferString() + "'", () -> readTable(collectionId));
+    }
 
+    private TableDescriptor alterTableIfNeeded(CollectionId collectionId, JdbcSinkRecord record) throws SQLException {
+        // A concurrent task altering the same table can make the database pick either the metadata read or the
+        // ALTER as a deadlock victim, so the whole check is repeated and re-evaluates the current table state.
+        return executeWithLockConflictRetries("alter table '" + collectionId.toFullIdentiferString() + "'",
+                () -> alterTableIfNeeded(collectionId, record, true));
+    }
+
+    private TableDescriptor alterTableIfNeeded(CollectionId collectionId, JdbcSinkRecord record, boolean retryOnFailure) throws SQLException {
         if (!hasTable(collectionId)) {
             LOGGER.error("Table '{}' does not exist and cannot be altered.", collectionId.toFullIdentiferString());
             throw new SQLException("Could not find table: " + collectionId.toFullIdentiferString());
         }
 
-        // Resolve table metadata from the database
         final TableDescriptor table = readTable(collectionId);
 
         // Delegating to dialect to deal with database case sensitivity.
@@ -204,14 +214,44 @@ public class DefaultRecordWriter implements RecordWriter {
 
         Transaction transaction = session.beginTransaction();
         try {
+            LOGGER.debug("Attempting to alter table '{}'.", collectionId.toFullIdentiferString());
             final String alterSql = dialect.getAlterTableStatement(table, record, missingFields);
             LOGGER.trace("SQL: {}", alterSql);
             session.createNativeQuery(alterSql, Object.class).executeUpdate();
             transaction.commit();
         }
-        catch (Exception e) {
+        catch (Exception alterFailure) {
             transaction.rollback();
-            throw e;
+            if (!retryOnFailure) {
+                throw alterFailure;
+            }
+            final TableDescriptor recheckedTable;
+            try {
+                recheckedTable = readTable(collectionId);
+            }
+            catch (Exception readFailure) {
+                readFailure.addSuppressed(alterFailure);
+                throw readFailure;
+            }
+            LOGGER.warn("Alter of table '{}' failed, rechecking schema before failing", collectionId.toFullIdentiferString());
+            if (dialect.resolveMissingFields(record, recheckedTable).isEmpty()) {
+                LOGGER.info("ALTER failed for '{}' but all required columns are now present, likely added by a concurrent task.",
+                        collectionId.toFullIdentiferString());
+                return recheckedTable;
+            }
+            if (isLockConflict(alterFailure) || isRetriable(alterFailure)) {
+                // A lock conflict means a concurrent task is likely still altering the table, so an immediate
+                // re-ALTER would race with it and could fail because the column now exists, hiding the lock
+                // conflict. Let the lock conflict retries wait and re-evaluate the table state instead.
+                throw alterFailure;
+            }
+            try {
+                return alterTableIfNeeded(collectionId, record, false);
+            }
+            catch (Exception retryFailure) {
+                retryFailure.addSuppressed(alterFailure);
+                throw retryFailure;
+            }
         }
         progressListener().tableAltered();
 
@@ -285,14 +325,111 @@ public class DefaultRecordWriter implements RecordWriter {
         throw new ConnectException("Exceeded max retries " + flushMaxRetries + " times, failed to " + description, lastException);
     }
 
+    @FunctionalInterface
+    private interface SchemaWork<T> {
+        T execute() throws SQLException;
+    }
+
+    /**
+     * Executes a schema resolution step, retrying it when the database aborted it because of a lock conflict,
+     * such as a deadlock between a metadata read and a concurrent {@code ALTER TABLE} from another task,
+     * or because of any other failure the dialect considers retriable.
+     * <p>
+     * The number of retries and the delay between them are controlled by {@code flush.max.retries} and
+     * {@code flush.retry.delay.ms}. Any failure that is neither a lock conflict nor retriable is rethrown
+     * immediately, and the last failure is rethrown unchanged once the retries are exhausted.
+     *
+     * @param description a description of the step, used in log messages
+     * @param work the schema resolution step to execute
+     * @param <T> the type of the step's result
+     * @return the result of the first successful execution of the step
+     * @throws SQLException if the step fails with a checked database error
+     */
+    private <T> T executeWithLockConflictRetries(String description, SchemaWork<T> work) throws SQLException {
+        int retries = 0;
+        while (true) {
+            try {
+                return work.execute();
+            }
+            catch (SQLException | RuntimeException e) {
+                if (!(isLockConflict(e) || isRetriable(e)) || retries >= flushMaxRetries) {
+                    throw e;
+                }
+                retries++;
+                LOGGER.warn("Failed to {} because of a lock conflict or retriable error. Retry {}/{} with delay {} ms",
+                        description, retries, flushMaxRetries, flushRetryDelay.toMillis());
+                try {
+                    Metronome.parker(flushRetryDelay, Clock.SYSTEM).pause();
+                }
+                catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new ConnectException("Interrupted while waiting to retry " + description, ie);
+                }
+            }
+        }
+    }
+
     protected record ResolvedTableRecords(TableDescriptor table, List<JdbcSinkRecord> inserts, List<JdbcSinkRecord> deletes) {
         boolean isEmpty() {
             return inserts.isEmpty() && deletes.isEmpty();
         }
     }
 
+    private TableDescriptor tableFromRecord(BatchRecord batchRecord) {
+        var collectionId = batchRecord.collectionId();
+        TableDescriptor currentTable;
+        JdbcSinkRecord record = (JdbcSinkRecord) batchRecord.record();
+        if (!tablesRegistry.containsKey(collectionId)) {
+            try {
+                if (config.getSchemaEvolutionMode().isSchemaEvolutionEnabled()) {
+                    currentTable = checkAndApplyTableChangesIfNeeded(collectionId, record);
+                }
+                else {
+                    if (hasTable(collectionId)) {
+                        currentTable = readTableWithLockConflictRetries(collectionId);
+                    }
+                    else {
+                        throw new ConnectException("Table '" + collectionId + "' does not exist and schema evolution is disabled");
+                    }
+                }
+                tablesRegistry.put(collectionId, currentTable);
+            }
+            catch (SQLException | JDBCException e) {
+                throw new ConnectException("Error while checking or applying table changes for collection '" + collectionId + "'", e);
+            }
+        }
+        else {
+            currentTable = tablesRegistry.get(collectionId);
+        }
+
+        Set<String> missingFields = dialect.resolveMissingFields(record, currentTable);
+        if (!missingFields.isEmpty()) {
+            if (config.getSchemaEvolutionMode().isSchemaEvolutionEnabled()) {
+                try {
+                    currentTable = checkAndApplyTableChangesIfNeeded(collectionId, record);
+                }
+                catch (SQLException | JDBCException e) {
+                    throw new ConnectException("Error while checking or applying table changes for collection '" + collectionId + "'", e);
+                }
+            }
+            else {
+                try {
+                    currentTable = readTableWithLockConflictRetries(collectionId);
+                }
+                catch (SQLException | JDBCException e) {
+                    throw new ConnectException("Error while reading table for collection '" + collectionId + "'", e);
+                }
+                if (!dialect.resolveMissingFields(record, currentTable).isEmpty()) {
+                    throw new ConnectException("Missing fields '" + missingFields + "' in table '" + collectionId + "'");
+                }
+            }
+            tablesRegistry.put(collectionId, currentTable);
+        }
+        return currentTable;
+    }
+
     protected Map<CollectionId, ResolvedTableRecords> resolveBatchByTable(Batch batch) {
-        Map<CollectionId, TableDescriptor> tables = new LinkedHashMap<>();
+        Map<CollectionId, TableDescriptor> tablesInBatch = new LinkedHashMap<>();
         Map<CollectionId, List<JdbcSinkRecord>> inserts = new LinkedHashMap<>();
         Map<CollectionId, List<JdbcSinkRecord>> deletes = new LinkedHashMap<>();
 
@@ -300,14 +437,7 @@ public class DefaultRecordWriter implements RecordWriter {
             var record = (JdbcKafkaSinkRecord) batchRecord.record();
             var collectionId = batchRecord.collectionId();
 
-            final TableDescriptor table;
-            try {
-                table = checkAndApplyTableChangesIfNeeded(collectionId, record);
-            }
-            catch (SQLException | JDBCException e) {
-                throw new ConnectException("Error while checking and applying table changes for collection '" + collectionId + "'", e);
-            }
-            tables.put(collectionId, table);
+            tablesInBatch.put(collectionId, tableFromRecord(batchRecord));
 
             if (record.isTruncate()) {
                 try {
@@ -326,7 +456,7 @@ public class DefaultRecordWriter implements RecordWriter {
         }
 
         Map<CollectionId, ResolvedTableRecords> result = new LinkedHashMap<>();
-        for (var entry : tables.entrySet()) {
+        for (var entry : tablesInBatch.entrySet()) {
             CollectionId id = entry.getKey();
             result.put(id, new ResolvedTableRecords(
                     entry.getValue(),
@@ -450,18 +580,8 @@ public class DefaultRecordWriter implements RecordWriter {
             Stopwatch allbindStopwatch = Stopwatch.reusable();
             allbindStopwatch.start();
             for (JdbcSinkRecord record : records) {
-                Stopwatch singlebindStopwatch = Stopwatch.reusable();
-                singlebindStopwatch.start();
                 bindValues(record, queryBinder);
-                singlebindStopwatch.stop();
-
-                Stopwatch addBatchStopwatch = Stopwatch.reusable();
-                addBatchStopwatch.start();
                 prepareStatement.addBatch();
-                addBatchStopwatch.stop();
-
-                LOGGER.trace("[PERF] Bind single record execution time {}", singlebindStopwatch.durations());
-                LOGGER.trace("[PERF] Add batch execution time {}", addBatchStopwatch.durations());
             }
             allbindStopwatch.stop();
             LOGGER.trace("[PERF] All records bind execution time {}", allbindStopwatch.durations());
@@ -545,6 +665,15 @@ public class DefaultRecordWriter implements RecordWriter {
             return new SqlStatementInfo(dialect.getDeleteStatement(table, firstRecord), false, true);
         }
         throw new DataException(String.format("Unable to get SQL statement for %s", firstRecord));
+    }
+
+    private static boolean isLockConflict(Throwable throwable) {
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            if (current instanceof LockAcquisitionException) {
+                return true;
+            }
+        }
+        return false;
     }
 
 }

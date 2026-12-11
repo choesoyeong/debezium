@@ -160,6 +160,102 @@ public class OracleJsonDataTypeIT extends AbstractAsyncEngineConnectorTest {
         assertThat(after(records.get(2))).isNull();
     }
 
+    @Test
+    @FixFor("debezium/dbz#3109")
+    public void shouldStreamJsonDataTypeValuesStoredOutOfLine() throws Exception {
+        connection.execute("CREATE TABLE dbz1884 (id number(9,0) primary key, extra_data json)");
+        TestHelper.streamTable(connection, "dbz1884");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM.DBZ1884")
+                .with(OracleConnectorConfig.LOB_ENABLED, Boolean.TRUE)
+                .build();
+
+        start(OracleConnector.class, config);
+        assertConnectorIsRunning();
+
+        waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+        // Documents of this size are not stored in the row, and LogMiner supplies them through a LOB locator
+        final String jsonInsertData = largeJsonDocument("a");
+        final String jsonUpdateData = largeJsonDocument("b");
+
+        connection.prepareQuery("INSERT INTO dbz1884 (id,extra_data) values (1,?)",
+                ps -> ps.setObject(1, jsonInsertData, OracleType.JSON), null);
+        connection.commit();
+
+        connection.prepareQuery("UPDATE dbz1884 SET extra_data = ? WHERE id = 1",
+                ps -> ps.setObject(1, jsonUpdateData, OracleType.JSON), null);
+        connection.commit();
+
+        List<SourceRecord> records = consumeRecordsByTopic(2).recordsForTopic(topicName("DBZ1884"));
+        assertThat(records).hasSize(2);
+
+        final SourceRecord insert = records.get(0);
+        VerifyRecord.isValidInsert(insert, "ID", 1);
+        assertThat(after(insert).get("ID")).isEqualTo(1);
+        assertThat(after(insert).get("EXTRA_DATA")).isEqualTo(jsonInsertData);
+
+        final SourceRecord update = records.get(1);
+        VerifyRecord.isValidUpdate(update, "ID", 1);
+        assertThat(after(update).get("ID")).isEqualTo(1);
+        assertThat(after(update).get("EXTRA_DATA")).isEqualTo(jsonUpdateData);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3100")
+    public void shouldStreamEachJsonStatementOfSameTransactionAsSeparateEvent() throws Exception {
+        connection.execute("CREATE TABLE dbz1884 (id number(9,0) primary key, val varchar2(50), extra_data json)");
+        TestHelper.streamTable(connection, "dbz1884");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM.DBZ1884")
+                .with(OracleConnectorConfig.LOB_ENABLED, Boolean.TRUE)
+                .build();
+
+        start(OracleConnector.class, config);
+        assertConnectorIsRunning();
+
+        waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+        // An update to a document that is not stored in the row has no UPDATE row in the redo
+        connection.executeWithoutCommitting("INSERT INTO dbz1884 (id,val,extra_data) values (1,'v0'," + largeJsonSql("a") + ")");
+        connection.executeWithoutCommitting("UPDATE dbz1884 SET extra_data = " + largeJsonSql("b") + " WHERE id = 1");
+        connection.executeWithoutCommitting("UPDATE dbz1884 SET extra_data = json('{\"c\":1}') WHERE id = 1");
+        connection.executeWithoutCommitting("UPDATE dbz1884 SET val = 'v1', extra_data = " + largeJsonSql("d") + " WHERE id = 1");
+        connection.executeWithoutCommitting("UPDATE dbz1884 SET extra_data = " + largeJsonSql("e") + " WHERE id = 1");
+        connection.commit();
+
+        List<SourceRecord> records = consumeRecordsByTopic(5).recordsForTopic(topicName("DBZ1884"));
+        assertThat(records).hasSize(5);
+
+        VerifyRecord.isValidInsert(records.get(0), "ID", 1);
+        assertThat(after(records.get(0)).get("VAL")).isEqualTo("v0");
+        assertThat(after(records.get(0)).get("EXTRA_DATA")).isEqualTo(largeJsonDocument("a"));
+
+        VerifyRecord.isValidUpdate(records.get(1), "ID", 1);
+        assertThat(after(records.get(1)).get("EXTRA_DATA")).isEqualTo(largeJsonDocument("b"));
+
+        VerifyRecord.isValidUpdate(records.get(2), "ID", 1);
+        assertThat(after(records.get(2)).get("EXTRA_DATA")).isEqualTo("{\"c\":1}");
+
+        VerifyRecord.isValidUpdate(records.get(3), "ID", 1);
+        assertThat(after(records.get(3)).get("VAL")).isEqualTo("v1");
+        assertThat(after(records.get(3)).get("EXTRA_DATA")).isEqualTo(largeJsonDocument("d"));
+
+        VerifyRecord.isValidUpdate(records.get(4), "ID", 1);
+        assertThat(after(records.get(4)).get("VAL")).isEqualTo("v1");
+        assertThat(after(records.get(4)).get("EXTRA_DATA")).isEqualTo(largeJsonDocument("e"));
+    }
+
+    private static String largeJsonSql(String character) {
+        return "JSON_OBJECT('k' VALUE RPAD('%1$s', 4000, '%1$s'), 'm' VALUE RPAD('%1$s', 4000, '%1$s') RETURNING JSON)".formatted(character);
+    }
+
+    private static String largeJsonDocument(String character) {
+        return "{\"k\":\"" + character.repeat(4000) + "\",\"m\":\"" + character.repeat(4000) + "\"}";
+    }
+
     private static Struct before(SourceRecord record) {
         return ((Struct) record.value()).getStruct(Envelope.FieldName.BEFORE);
     }

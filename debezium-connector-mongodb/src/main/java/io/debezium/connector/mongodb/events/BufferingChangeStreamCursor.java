@@ -7,6 +7,7 @@ package io.debezium.connector.mongodb.events;
 
 import java.io.Closeable;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
@@ -15,7 +16,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
@@ -39,6 +40,8 @@ import io.debezium.connector.mongodb.MongoDbTaskContext;
 import io.debezium.connector.mongodb.metrics.MongoDbStreamingChangeEventSourceMetrics;
 import io.debezium.util.Clock;
 import io.debezium.util.DelayStrategy;
+import io.debezium.util.ElapsedTimeStrategy;
+import io.debezium.util.Strings;
 import io.debezium.util.Threads;
 
 /**
@@ -58,7 +61,7 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
 
     private final EventFetcher<TResult> fetcher;
     private final ExecutorService executor;
-    private final DelayStrategy throttler;
+    private final long maxSleepMillis;
     private BsonDocument lastResumeToken = null;
 
     /**
@@ -122,13 +125,28 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
      */
     public static final class EventFetcher<TResult> implements Runnable, Closeable {
 
+        enum State {
+            NEW,
+            RUNNING,
+            CLOSED
+        }
+
         public static final long QUEUE_OFFER_TIMEOUT_MS = 100;
+        private static final Duration INITIAL_BUFFER_FULL_LOG_PERIOD = Duration.ofSeconds(5);
+        private static final Duration MAX_BUFFER_FULL_LOG_PERIOD = Duration.ofMinutes(2);
+
+        private record BufferedEvent<TResult>(ResumableChangeStreamEvent<TResult> event, long sizeInBytes) {
+        }
 
         private final ChangeStreamIterable<TResult> stream;
         private final Semaphore capacity;
-        private final Queue<ResumableChangeStreamEvent<TResult>> queue;
+        private final long maxBufferSizeInBytes;
+        private final AtomicLong bufferSizeInBytes = new AtomicLong();
+        private final String eventLimitDescription;
+        private final String sizeLimitDescription;
+        private final Queue<BufferedEvent<TResult>> queue;
         private final DelayStrategy throttler;
-        private final AtomicBoolean running;
+        private final AtomicReference<State> state;
         private final AtomicReference<MongoChangeStreamCursor<ChangeStreamDocument<TResult>>> cursorRef;
         private final AtomicReference<Throwable> error;
         private final MongoDbStreamingChangeEventSourceMetrics metrics;
@@ -136,19 +154,31 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
         private int noMessageIterations = 0;
         private final Lock lock = new ReentrantLock();
         private final Condition resumed = lock.newCondition();
+        private final Condition eventAvailable = lock.newCondition();
+        private final Condition bufferSpaceAvailable = lock.newCondition();
         private volatile boolean paused;
+        private volatile boolean consumerWaiting;
+        private volatile boolean producerWaiting;
+        // Only accessed by the fetching thread; null while the buffer accepts events
+        private ElapsedTimeStrategy bufferFullLogDelay;
+        private Instant bufferFullSince;
+        private long bufferFullCount = 0;
 
         public EventFetcher(ChangeStreamIterable<TResult> stream,
                             int capacity,
+                            long maxBufferSizeInBytes,
                             MongoDbStreamingChangeEventSourceMetrics metrics,
                             Clock clock,
                             DelayStrategy throttler) {
             this.stream = stream;
             this.capacity = new Semaphore(capacity);
+            this.maxBufferSizeInBytes = maxBufferSizeInBytes;
+            this.eventLimitDescription = "limit of " + capacity + " events";
+            this.sizeLimitDescription = "size limit of " + maxBufferSizeInBytes + " bytes";
             this.metrics = metrics;
             this.clock = clock;
             this.throttler = throttler;
-            this.running = new AtomicBoolean(false);
+            this.state = new AtomicReference<>(State.NEW);
             this.cursorRef = new AtomicReference<>(null);
             this.queue = new ConcurrentLinkedQueue<>();
             this.error = new AtomicReference<>(null);
@@ -156,19 +186,25 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
 
         public EventFetcher(ChangeStreamIterable<TResult> stream,
                             int capacity,
+                            long maxBufferSizeInBytes,
                             MongoDbStreamingChangeEventSourceMetrics metrics,
                             Clock clock,
                             Duration throttleMaxSleep) {
-            this(stream, capacity, metrics, clock, DelayStrategy.constant(throttleMaxSleep));
+            this(stream, capacity, maxBufferSizeInBytes, metrics, clock, DelayStrategy.constant(throttleMaxSleep));
         }
 
         /**
-         * Indicates whether event fetching is running and the internal cursor is open
+         * Indicates whether the internal cursor has been opened and the fetcher has not been closed.
+         * Pausing event fetching does not change this lifecycle state.
          *
          * @return true if running, false otherwise
          */
         public boolean isRunning() {
-            return running.get();
+            return state.get() == State.RUNNING;
+        }
+
+        private boolean isClosed() {
+            return state.get() == State.CLOSED;
         }
 
         /**
@@ -191,7 +227,15 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
 
         @Override
         public void close() {
-            running.set(false);
+            state.set(State.CLOSED);
+            lock.lock();
+            try {
+                eventAvailable.signalAll();
+                bufferSpaceAvailable.signalAll();
+            }
+            finally {
+                lock.unlock();
+            }
         }
 
         public boolean isPaused() {
@@ -229,16 +273,83 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
         }
 
         public ResumableChangeStreamEvent<TResult> poll() {
-            var event = queue.poll();
-            if (event == null) {
+            var buffered = queue.poll();
+            if (buffered == null) {
                 if (hasError()) {
                     throw new DebeziumException("Unable to fetch change stream events", getError());
                 }
+                return null;
             }
-            else {
-                capacity.release();
+            capacity.release();
+            if (maxBufferSizeInBytes > 0) {
+                bufferSizeInBytes.addAndGet(-buffered.sizeInBytes());
+                signalBufferSpaceAvailable();
             }
-            return event;
+            return buffered.event();
+        }
+
+        private void signalBufferSpaceAvailable() {
+            // Avoid taking a lock for every event unless the fetcher waits for buffer space.
+            if (producerWaiting) {
+                lock.lock();
+                try {
+                    bufferSpaceAvailable.signal();
+                }
+                finally {
+                    lock.unlock();
+                }
+            }
+        }
+
+        private boolean awaitBufferSpace() throws InterruptedException {
+            if (maxBufferSizeInBytes <= 0 || bufferSizeInBytes.get() < maxBufferSizeInBytes) {
+                return true;
+            }
+            lock.lockInterruptibly();
+            try {
+                // Register before checking the size so that a release cannot be missed
+                // between the size check and releasing the lock in awaitNanos().
+                producerWaiting = true;
+                long remainingNanos = TimeUnit.MILLISECONDS.toNanos(QUEUE_OFFER_TIMEOUT_MS);
+                while (bufferSizeInBytes.get() >= maxBufferSizeInBytes && !isClosed() && remainingNanos > 0) {
+                    remainingNanos = bufferSpaceAvailable.awaitNanos(remainingNanos);
+                }
+                return bufferSizeInBytes.get() < maxBufferSizeInBytes;
+            }
+            finally {
+                producerWaiting = false;
+                lock.unlock();
+            }
+        }
+
+        void awaitEvent(long timeoutMillis) throws InterruptedException {
+            lock.lockInterruptibly();
+            try {
+                // Register before checking the queue so that an enqueue cannot be missed
+                // between the empty check and releasing the lock in awaitNanos().
+                consumerWaiting = true;
+                long remainingNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+                while (queue.isEmpty() && !hasError() && !isClosed() && remainingNanos > 0) {
+                    remainingNanos = eventAvailable.awaitNanos(remainingNanos);
+                }
+            }
+            finally {
+                consumerWaiting = false;
+                lock.unlock();
+            }
+        }
+
+        private void signalEventAvailable() {
+            // Avoid taking a lock for every event while the consumer is draining a backlog.
+            if (consumerWaiting) {
+                lock.lock();
+                try {
+                    eventAvailable.signal();
+                }
+                finally {
+                    lock.unlock();
+                }
+            }
         }
 
         public boolean isEmpty() {
@@ -257,16 +368,24 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
 
         @Override
         public void run() {
+            if (isClosed()) {
+                return;
+            }
             try (MongoChangeStreamCursor<ChangeStreamDocument<TResult>> cursor = stream.cursor()) {
                 cursorRef.compareAndSet(null, cursor);
-                running.set(true);
+                // close() may have been called while opening the MongoDB cursor.
+                if (!state.compareAndSet(State.NEW, State.RUNNING)) {
+                    return;
+                }
                 noMessageIterations = 0;
                 fetchEvents(cursor);
             }
             catch (InterruptedException e) {
-                LOGGER.error("Fetcher thread interrupted", e);
+                if (!isClosed()) {
+                    error.set(e);
+                    LOGGER.error("Fetcher thread interrupted", e);
+                }
                 Thread.currentThread().interrupt();
-                throw new DebeziumException("Fetcher thread interrupted", e);
             }
             catch (Throwable e) {
                 error.set(e);
@@ -280,6 +399,7 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
 
         private void fetchEvents(MongoChangeStreamCursor<ChangeStreamDocument<TResult>> cursor) throws InterruptedException {
             ResumableChangeStreamEvent<TResult> lastEvent = null;
+            long lastEventSize = 0;
             var repeat = false;
             while (isRunning()) {
                 if (!repeat) {
@@ -292,8 +412,10 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
                         continue;
                     }
                     lastEvent = maybeEvent.get();
+                    // Estimate the size once, the event may be offered repeatedly while the buffer is full
+                    lastEventSize = maxBufferSizeInBytes > 0 ? ApproximateBsonSizeCalculator.getApproximateEventSize(lastEvent) : 0;
                 }
-                repeat = !enqueue(lastEvent);
+                repeat = !enqueue(lastEvent, lastEventSize);
             }
         }
 
@@ -322,14 +444,45 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
             }
         }
 
-        private boolean enqueue(ResumableChangeStreamEvent<TResult> event) throws InterruptedException {
+        private boolean enqueue(ResumableChangeStreamEvent<TResult> event, long sizeInBytes) throws InterruptedException {
             var available = this.capacity.tryAcquire(QUEUE_OFFER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             if (!available) {
-                LOGGER.warn("Unable to acquire buffer lock, buffer queue is likely full");
+                logBufferFull(eventLimitDescription);
                 return false;
             }
-            // always true
-            return queue.offer(event);
+            // An event is accepted while the buffer is below the byte limit, so a single
+            // event larger than the limit can still be buffered and the fetcher never stalls.
+            if (!awaitBufferSpace()) {
+                capacity.release();
+                logBufferFull(sizeLimitDescription);
+                return false;
+            }
+            bufferFullLogDelay = null;
+            if (maxBufferSizeInBytes > 0) {
+                bufferSizeInBytes.addAndGet(sizeInBytes);
+            }
+            // ConcurrentLinkedQueue.offer() always succeeds.
+            queue.offer(new BufferedEvent<>(event, sizeInBytes));
+            signalEventAvailable();
+            return true;
+        }
+
+        private void logBufferFull(String limit) {
+            // A small buffer with a slow consumer is full most of the time, so only report a stall periodically.
+            // Each stall starts a new reporting schedule so that the warning reflects the current stall.
+            if (bufferFullLogDelay == null) {
+                bufferFullLogDelay = ElapsedTimeStrategy.exponential(clock, INITIAL_BUFFER_FULL_LOG_PERIOD, MAX_BUFFER_FULL_LOG_PERIOD);
+                bufferFullSince = clock.currentTime();
+                bufferFullCount = 0;
+            }
+            bufferFullCount++;
+            if (bufferFullLogDelay.hasElapsed()) {
+                final Instant currentTime = clock.currentTime();
+                LOGGER.warn("Change stream buffer reached its {}, unable to buffer an event {} times during previous {}", limit, bufferFullCount,
+                        Strings.duration(Duration.between(bufferFullSince, currentTime).toMillis()));
+                bufferFullSince = currentTime;
+                bufferFullCount = 0;
+            }
         }
     }
 
@@ -339,9 +492,17 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
                                                                               MongoDbStreamingChangeEventSourceMetrics metrics,
                                                                               Clock clock) {
         var config = taskContext.getConfig();
+        var capacity = config.getCursorBufferMaxEvents();
+        var maxSizeInBytes = config.getCursorBufferMaxBytes();
+        if (maxSizeInBytes > 0) {
+            LOGGER.info("Change stream fetcher buffer capacity: {} events, {} bytes", capacity, maxSizeInBytes);
+        }
+        else {
+            LOGGER.info("Change stream fetcher buffer capacity: {} events", capacity);
+        }
 
         return new BufferingChangeStreamCursor<>(
-                new EventFetcher<>(stream, config.getMaxBatchSize(), metrics, clock, config.getPollInterval()),
+                new EventFetcher<>(stream, capacity, maxSizeInBytes, metrics, clock, config.getPollInterval()),
                 Threads.newFixedThreadPool(MongoDbConnector.class, taskContext.getServerName(), "replicator-fetcher", 1),
                 config.getPollInterval());
     }
@@ -351,16 +512,15 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
      *
      * @param fetcher MongoDB change event fetcher
      * @param executor executor used to dispatch buffering thread
-     * @param throttler throttling mechanism
+     * @param throttleMaxSleep maximum duration of an individual wait for a buffered event
      */
-    public BufferingChangeStreamCursor(EventFetcher<TResult> fetcher, ExecutorService executor, DelayStrategy throttler) {
+    public BufferingChangeStreamCursor(EventFetcher<TResult> fetcher, ExecutorService executor, Duration throttleMaxSleep) {
         this.fetcher = fetcher;
         this.executor = executor;
-        this.throttler = throttler;
-    }
-
-    public BufferingChangeStreamCursor(EventFetcher<TResult> fetcher, ExecutorService executor, Duration throttleMaxSleep) {
-        this(fetcher, executor, DelayStrategy.boundedExponential(Duration.ofMillis(1), throttleMaxSleep, 2));
+        this.maxSleepMillis = throttleMaxSleep.toMillis();
+        if (maxSleepMillis <= 1) {
+            throw new IllegalArgumentException("Maximum delay must be greater than initial delay");
+        }
     }
 
     public BufferingChangeStreamCursor<TResult> start() {
@@ -371,6 +531,20 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
 
     @Override
     public ResumableChangeStreamEvent<TResult> tryNext() {
+        try {
+            return tryNextInterruptibly();
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new DebeziumException("Interrupted while waiting for change stream events", e);
+        }
+    }
+
+    /**
+     * Reads the next buffered event, allowing the streaming loop to handle shutdown
+     * interruption separately from a failure to fetch events.
+     */
+    public ResumableChangeStreamEvent<TResult> tryNextInterruptibly() throws InterruptedException {
         var event = pollWithDelay();
         if (event != null) {
             lastResumeToken = event.resumeToken;
@@ -398,15 +572,23 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
      *
      * @return event or null if not available within time limit
      */
-    private ResumableChangeStreamEvent<TResult> pollWithDelay() {
-        boolean slept;
-        ResumableChangeStreamEvent<TResult> event;
-        do {
-            event = fetcher.poll();
-            slept = throttler.sleepWhen(event == null);
-        } while (slept);
+    private ResumableChangeStreamEvent<TResult> pollWithDelay() throws InterruptedException {
+        long delayMillis = 1;
+        while (true) {
+            final var event = fetcher.poll();
+            if (event != null || fetcher.isClosed()) {
+                return event;
+            }
 
-        return event;
+            fetcher.awaitEvent(delayMillis);
+
+            // Keep the existing bounded exponential timeout (1, 2, ... max), but
+            // let an arriving event end any individual wait immediately.
+            if (delayMillis == maxSleepMillis) {
+                return fetcher.poll();
+            }
+            delayMillis += Math.min(delayMillis, maxSleepMillis - delayMillis);
+        }
     }
 
     public void resume() {
@@ -449,6 +631,24 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
         return fetcher.cursorRef.get().getServerAddress();
     }
 
+    /**
+     * Returns the address of the server hosting the underlying cursor, if the fetcher has opened it.
+     */
+    public Optional<ServerAddress> getCurrentServerAddress() {
+        final var cursor = fetcher.cursorRef.get();
+        if (cursor == null) {
+            return Optional.empty();
+        }
+
+        try {
+            return Optional.ofNullable(cursor.getServerAddress());
+        }
+        catch (IllegalStateException e) {
+            // The fetcher closed the cursor concurrently; the address is simply unavailable.
+            return Optional.empty();
+        }
+    }
+
     @Override
     public void close() {
         fetcher.close();
@@ -458,6 +658,7 @@ public class BufferingChangeStreamCursor<TResult> implements MongoChangeStreamCu
             executor.awaitTermination(FETCHER_SHUTDOWN_TIMEOUT, TimeUnit.SECONDS);
         }
         catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             LOGGER.warn("Interrupted while waiting for fetcher thread shutdown");
         }
     }

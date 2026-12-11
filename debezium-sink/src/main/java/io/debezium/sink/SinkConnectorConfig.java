@@ -8,7 +8,11 @@ package io.debezium.sink;
 import java.util.Set;
 
 import org.apache.kafka.common.config.ConfigDef;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import io.debezium.config.Configuration;
+import io.debezium.config.ConnectorConfigValidationHelper;
 import io.debezium.config.EnumeratedValue;
 import io.debezium.config.Field;
 import io.debezium.sink.filter.FieldFilterFactory.FieldNameFilter;
@@ -16,6 +20,18 @@ import io.debezium.sink.naming.CollectionNamingStrategy;
 import io.debezium.sink.naming.DefaultCollectionNamingStrategy;
 
 public interface SinkConnectorConfig {
+
+    /**
+     * Hidden LOGGER.
+     *
+     * @return Logger returns the interface's internal non-public LOGGER.
+     */
+    private static Logger getLogger() {
+        final class LogHolder {
+            private static final Logger LOGGER = LoggerFactory.getLogger(SinkConnectorConfig.class);
+        }
+        return LogHolder.LOGGER;
+    }
 
     /**
      * Different modes that which primary keys are handled.
@@ -65,9 +81,13 @@ public interface SinkConnectorConfig {
         }
 
         public static PrimaryKeyMode parse(String value) {
-            for (PrimaryKeyMode option : PrimaryKeyMode.values()) {
-                if (option.getValue().equalsIgnoreCase(value)) {
-                    return option;
+            if (value != null) {
+                // config values are not trimmed, but the enum validator accepts padded values
+                final String trimmed = value.trim();
+                for (PrimaryKeyMode option : PrimaryKeyMode.values()) {
+                    if (option.getValue().equalsIgnoreCase(trimmed)) {
+                        return option;
+                    }
                 }
             }
             return PrimaryKeyMode.RECORD_KEY;
@@ -82,7 +102,7 @@ public interface SinkConnectorConfig {
     /**
      * Different modes for how keyed messages are batched.
      */
-    enum KeyedMessageBatchMode implements EnumeratedValue {
+    enum BufferMode implements EnumeratedValue {
         /**
          * All events are preserved and passed through without deduplication.
          * Batches are split at duplicate-key boundaries.
@@ -96,17 +116,21 @@ public interface SinkConnectorConfig {
 
         private final String mode;
 
-        KeyedMessageBatchMode(String mode) {
+        BufferMode(String mode) {
             this.mode = mode;
         }
 
-        public static KeyedMessageBatchMode parse(String value) {
-            for (KeyedMessageBatchMode option : KeyedMessageBatchMode.values()) {
-                if (option.getValue().equalsIgnoreCase(value)) {
-                    return option;
+        public static BufferMode parse(String value) {
+            if (value != null) {
+                // config values are not trimmed, but the enum validator accepts padded values
+                final String trimmed = value.trim();
+                for (BufferMode option : BufferMode.values()) {
+                    if (option.getValue().equalsIgnoreCase(trimmed)) {
+                        return option;
+                    }
                 }
             }
-            return KeyedMessageBatchMode.DEDUPLICATION;
+            return BufferMode.DEDUPLICATION;
         }
 
         @Override
@@ -139,6 +163,10 @@ public interface SinkConnectorConfig {
             .withDescription("Name of the strategy class that defines the collection name from the topic name. It implements the CollectionNamingStrategy interface.")
             .withDeprecatedAliases(DEPRECATED_TABLE_NAMING_STRATEGY);
 
+    private static int validateFieldFilters(Configuration config, Field field, Field.ValidationOutput problems) {
+        return ConnectorConfigValidationHelper.validateExcludeField(config, FIELD_INCLUDE_LIST_FIELD, FIELD_EXCLUDE_LIST_FIELD, problems);
+    }
+
     String FIELD_INCLUDE_LIST = "field.include.list";
     Field FIELD_INCLUDE_LIST_FIELD = Field.create(FIELD_INCLUDE_LIST)
             .withDisplayName("Include Fields")
@@ -147,7 +175,7 @@ public interface SinkConnectorConfig {
             .withWidth(ConfigDef.Width.LONG)
             .withImportance(ConfigDef.Importance.MEDIUM)
             .withValidation(Field::isListOfRegex)
-            .withDescription("A comma-separated list of regular expressions matching fully-qualified names of fields that "
+            .withDescription("A comma-separated list of regular expressions matching fully-qualified names of value fields that "
                     + "should be included in change events. The field names must be delimited by the format <topic>:<field> ");
 
     String FIELD_EXCLUDE_LIST = "field.exclude.list";
@@ -157,8 +185,8 @@ public interface SinkConnectorConfig {
             .withGroup(Field.createGroupEntry(Field.Group.FILTERS))
             .withWidth(ConfigDef.Width.LONG)
             .withImportance(ConfigDef.Importance.MEDIUM)
-            .withValidation(Field::isListOfRegex)
-            .withDescription("A comma-separated list of regular expressions matching fully-qualified names of fields that "
+            .withValidation(Field::isListOfRegex, SinkConnectorConfig::validateFieldFilters)
+            .withDescription("A comma-separated list of regular expressions matching fully-qualified names of value fields that "
                     + "should be excluded from change events. The field names must be delimited by the format <topic>:<field> ");
 
     String TRUNCATE_ENABLED = "truncate.enabled";
@@ -171,6 +199,25 @@ public interface SinkConnectorConfig {
             .withDefault(false)
             .withDescription("Whether to process debezium event `t` as truncate statement.");
 
+    private static int validateDeleteEnabled(Configuration config, Field field, Field.ValidationOutput problems) {
+        var deleteEnabled = config.getBoolean(field);
+        if (deleteEnabled) {
+            final PrimaryKeyMode primaryKeyMode = PrimaryKeyMode.parse(config.getString(PRIMARY_KEY_MODE_FIELD.name()));
+
+            if (!PrimaryKeyMode.RECORD_KEY.equals(primaryKeyMode)
+                    && !PrimaryKeyMode.RECORD_VALUE.equals(primaryKeyMode)
+                    && !PrimaryKeyMode.RECORD_HEADER.equals(primaryKeyMode)) {
+                problems.accept(field, deleteEnabled, String.format(
+                        "Cannot enable '%s' when '%s' is set to '%s': deletes require a primary key to identify target rows. Valid modes are '%s', '%s', or '%s' or disable '%s'.",
+                        DELETE_ENABLED_FIELD.name(), PRIMARY_KEY_MODE_FIELD.name(), primaryKeyMode,
+                        PrimaryKeyMode.RECORD_KEY.getValue(), PrimaryKeyMode.RECORD_VALUE.getValue(), PrimaryKeyMode.RECORD_HEADER.getValue(),
+                        DELETE_ENABLED_FIELD.name()));
+                return 1;
+            }
+        }
+        return 0;
+    }
+
     String DELETE_ENABLED = "delete.enabled";
     Field DELETE_ENABLED_FIELD = Field.create(DELETE_ENABLED)
             .withDisplayName("Controls whether records can be deleted by the connector")
@@ -179,12 +226,14 @@ public interface SinkConnectorConfig {
             .withWidth(ConfigDef.Width.SHORT)
             .withImportance(ConfigDef.Importance.LOW)
             .withDefault(false)
-            .withDescription("Whether to treat `null` record values as deletes. Requires primary.key.mode to be `record.key`.");
+            .withValidation(SinkConnectorConfig::validateDeleteEnabled)
+            .withDescription("Whether to process delete events and remove the corresponding rows or documents. "
+                    + "Requires primary.key.mode to be 'record_key', 'record_value', or 'record_header'.");
 
     String PRIMARY_KEY_MODE = "primary.key.mode";
     Field PRIMARY_KEY_MODE_FIELD = Field.create(PRIMARY_KEY_MODE)
             .withDisplayName("Primary key mode")
-            .withEnum(PrimaryKeyMode.class, PrimaryKeyMode.NONE)
+            .withEnum(PrimaryKeyMode.class, PrimaryKeyMode.RECORD_KEY)
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTOR))
             .withWidth(ConfigDef.Width.SHORT)
             .withImportance(ConfigDef.Importance.HIGH)
@@ -202,14 +251,14 @@ public interface SinkConnectorConfig {
             .withDescription("Specifies how many records to attempt to batch together into the destination table, when possible. " +
                     "You can also configure the connector’s underlying consumer’s max.poll.records using consumer.override.max.poll.records in the connector configuration.");
 
-    String KEYED_MESSAGE_BATCH_MODE = "keyed.message.batch.mode";
-    Field KEYED_MESSAGE_BATCH_MODE_FIELD = Field.create(KEYED_MESSAGE_BATCH_MODE)
-            .withDisplayName("Keyed message batch mode")
-            .withEnum(KeyedMessageBatchMode.class, KeyedMessageBatchMode.DEDUPLICATION)
+    String BUFFER_MODE = "buffer.mode";
+    Field BUFFER_MODE_FIELD = Field.create(BUFFER_MODE)
+            .withDisplayName("Buffer mode")
+            .withEnum(BufferMode.class, BufferMode.DEDUPLICATION)
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTOR_ADVANCED, 5))
             .withWidth(ConfigDef.Width.SHORT)
             .withImportance(ConfigDef.Importance.MEDIUM)
-            .withDescription("Controls how keyed records are batched. "
+            .withDescription("Controls how keyed records are handled by the buffer. "
                     + "'deduplication' (default) deduplicates records by key within a batch (last-write-wins). "
                     + "'passthrough' preserves all events and splits batches at duplicate-key boundaries.");
 
@@ -221,7 +270,7 @@ public interface SinkConnectorConfig {
             .withWidth(ConfigDef.Width.MEDIUM)
             .withImportance(ConfigDef.Importance.LOW)
             .withDescription("A comma-separated list of primary key field names. " +
-                    "This is interpreted differently depending on " + PRIMARY_KEY_MODE + ".");
+                    "This is interpreted differently depending on " + PRIMARY_KEY_MODE_FIELD.name() + ".");
 
     String CLOUDEVENTS_SCHEMA_NAME_PATTERN = "cloud.events.schema.name.pattern";
     Field CLOUDEVENTS_SCHEMA_NAME_PATTERN_FIELD = Field.create(CLOUDEVENTS_SCHEMA_NAME_PATTERN)
@@ -240,7 +289,7 @@ public interface SinkConnectorConfig {
             .withGroup(Field.createGroupEntry(Field.Group.ADVANCED, 0))
             .withWidth(ConfigDef.Width.SHORT)
             .withImportance(ConfigDef.Importance.MEDIUM)
-            .withDefault(false)
+            .withDefault(true)
             .withDescription("Enables usage of the new shared sink connector framework logic.");
 
     /**
@@ -251,9 +300,9 @@ public interface SinkConnectorConfig {
     /**
      * Returns the keyed message batch mode.
      * Either 'deduplication' (default) or 'passthrough'.
-     * @see KeyedMessageBatchMode
+     * @see BufferMode
      */
-    KeyedMessageBatchMode getKeyedMessageBatchMode();
+    BufferMode getBufferMode();
 
     /**
      * Returns the primary key mode.

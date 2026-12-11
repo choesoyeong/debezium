@@ -25,7 +25,6 @@ import io.debezium.pipeline.spi.Partition;
 import io.debezium.relational.Column;
 import io.debezium.relational.RelationalChangeRecordEmitter;
 import io.debezium.relational.Table;
-import io.debezium.relational.TableId;
 import io.debezium.relational.TableSchema;
 import io.debezium.util.Clock;
 import io.debezium.util.Strings;
@@ -143,11 +142,10 @@ public abstract class BaseChangeRecordEmitter<T> extends RelationalChangeRecordE
      * @return the query string for the reselect query
      */
     private String getReselectQuery(List<Column> reselectColumns, Table table, OracleConnection connection) {
-        final TableId id = new TableId(null, table.id().schema(), table.id().table());
         final StringBuilder query = new StringBuilder("SELECT ")
                 .append(reselectColumns.stream().map(c -> connection.quoteIdentifier(c.name())).collect(Collectors.joining(", ")))
                 .append(" FROM ")
-                .append(id.toDoubleQuotedString())
+                .append(connection.quotedTableIdString(table.id()))
                 .append(" WHERE ");
 
         for (int i = 0; i < table.primaryKeyColumnNames().size(); ++i) {
@@ -215,6 +213,30 @@ public abstract class BaseChangeRecordEmitter<T> extends RelationalChangeRecordE
         }
         catch (SQLException e) {
             throw new DebeziumException(String.format("Failed to execute reselect query for value '%s'.", value), e);
+        }
+    }
+
+    /**
+     * Evaluates the given SQL expression against {@code DUAL}, binding the parameter to its single
+     * bind variable placeholder.
+     *
+     * @param connection the underlying jdbc connection, should not be {@code null}
+     * @param expression the SQL expression with exactly one bind variable placeholder, should not be {@code null}
+     * @param parameter the value to bind to the expression, may be {@code null}
+     * @return the evaluated value
+     */
+    protected Object convertValueViaQuery(Connection connection, String expression, Object parameter) {
+        try (PreparedStatement statement = connection.prepareStatement(String.format("SELECT %s FROM DUAL", expression))) {
+            statement.setObject(1, parameter);
+            try (ResultSet rs = statement.executeQuery()) {
+                if (!rs.next()) {
+                    throw new DebeziumException("Expected query to return a value but did not.");
+                }
+                return rs.getObject(1);
+            }
+        }
+        catch (SQLException e) {
+            throw new DebeziumException(String.format("Failed to execute reselect query '%s' for value '%s'.", expression, parameter), e);
         }
     }
 }

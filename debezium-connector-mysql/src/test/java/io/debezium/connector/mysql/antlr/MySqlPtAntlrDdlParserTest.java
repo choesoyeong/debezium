@@ -7,6 +7,7 @@ package io.debezium.connector.mysql.antlr;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.sql.Types;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -24,6 +25,8 @@ import io.debezium.doc.FixFor;
 import io.debezium.jdbc.JdbcValueConverters;
 import io.debezium.jdbc.TemporalPrecisionMode;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
+import io.debezium.relational.Table;
+import io.debezium.relational.Tables;
 import io.debezium.relational.Tables.TableFilter;
 import io.debezium.relational.ddl.DdlChanges;
 import io.debezium.relational.ddl.SimpleDdlParserListener;
@@ -56,6 +59,11 @@ public class MySqlPtAntlrDdlParserTest
     }
 
     @Override
+    protected MySqlPtAntlrDdlParser getParser(SimpleDdlParserListener listener, BinlogConnectorConfig.RealHandlingMode realHandlingMode) {
+        return new MySqlPtDdlParserWithSimpleTestListener(listener, realHandlingMode);
+    }
+
+    @Override
     protected MySqlValueConverters getValueConverters() {
         return new MySqlValueConvertersFactory().create(
                 RelationalDatabaseConnectorConfig.DecimalHandlingMode.parse(JdbcValueConverters.DecimalMode.DOUBLE.name()),
@@ -73,6 +81,53 @@ public class MySqlPtAntlrDdlParserTest
     @Override
     protected List<String> extractEnumAndSetOptions(List<String> enumValues) {
         return MySqlPtAntlrDdlParser.extractEnumAndSetOptions(enumValues);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2842")
+    void shouldParseAlterDatabaseWithDefaultCharsetWithoutDatabaseName() {
+        parser.parse("CREATE DATABASE db1 CHARACTER SET latin1;", tables);
+        parser.parse("USE db1;", tables);
+
+        parser.parse("ALTER DATABASE DEFAULT CHARACTER SET utf8mb4;", tables);
+        parser.parse("USE db1;", tables);
+        assertThat(parser.systemVariables().getVariable("character_set_database")).isEqualToIgnoringCase("utf8mb4");
+
+        parser.parse("ALTER SCHEMA DEFAULT CHARSET latin2 DEFAULT COLLATE latin2_general_ci;", tables);
+        parser.parse("USE db1;", tables);
+        assertThat(parser.systemVariables().getVariable("character_set_database")).isEqualToIgnoringCase("latin2");
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2842")
+    void shouldParseAlterDatabaseWithDefaultCharsetAndDatabaseName() {
+        parser.parse("CREATE DATABASE db1 CHARACTER SET latin1;", tables);
+        parser.parse("CREATE DATABASE db2 CHARACTER SET latin1;", tables);
+        parser.parse("USE db1;", tables);
+
+        parser.parse("ALTER DATABASE db2 DEFAULT CHARSET latin2;", tables);
+        parser.parse("USE db1;", tables);
+        assertThat(parser.systemVariables().getVariable("character_set_database")).isEqualToIgnoringCase("latin1");
+        parser.parse("USE db2;", tables);
+        assertThat(parser.systemVariables().getVariable("character_set_database")).isEqualToIgnoringCase("latin2");
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2217")
+    public void shouldApplyRealHandlingMode() {
+        final String ddl = "CREATE TABLE realtable (id INT PRIMARY KEY, r REAL);";
+
+        final Tables doubleTables = new Tables();
+        final MySqlPtAntlrDdlParser doubleParser = new MySqlPtAntlrDdlParser(
+                false, false, false, TableFilter.includeAll(), new MySqlCharsetRegistry(), BinlogConnectorConfig.RealHandlingMode.DOUBLE);
+        doubleParser.parse(ddl, doubleTables);
+        assertThat(doubleTables.forTable(null, null, "realtable").columnWithName("r").jdbcType()).isEqualTo(Types.DOUBLE);
+
+        final Tables floatTables = new Tables();
+        final MySqlPtAntlrDdlParser floatParser = new MySqlPtAntlrDdlParser(
+                false, false, false, TableFilter.includeAll(), new MySqlCharsetRegistry(), BinlogConnectorConfig.RealHandlingMode.FLOAT);
+        floatParser.parse(ddl, floatTables);
+        assertThat(floatTables.forTable(null, null, "realtable").columnWithName("r").jdbcType()).isEqualTo(Types.REAL);
     }
 
     @Test
@@ -132,6 +187,54 @@ public class MySqlPtAntlrDdlParserTest
         assertThat(tables.size()).isEqualTo(0);
     }
 
+    @Test
+    @FixFor("debezium/dbz#3102")
+    void shouldParseCastToTemporalTypeWithFractionalSecondsPrecision() {
+        parser.parse("CREATE TABLE dbz3102 (id bigint primary key, status json);", tables);
+        assertThat(parser.getParsingExceptionsFromWalker()).isEmpty();
+
+        parser.parse("ALTER TABLE dbz3102 ADD COLUMN status_ts DATETIME(6) "
+                + "GENERATED ALWAYS AS (CAST(status AS DATETIME(6))) STORED;", tables);
+        assertThat(parser.getParsingExceptionsFromWalker()).isEmpty();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3102")
+    void shouldParseGeneratedColumnWithCastToDatetime() {
+        final String ddl = "CREATE TABLE diagnosis_tasks (id bigint primary key, context_id bigint, status json);"
+                + "/*app=ndb*/ ALTER TABLE diagnosis_tasks "
+                + "ADD COLUMN status_state VARCHAR(64) "
+                + "GENERATED ALWAYS AS (JSON_UNQUOTE(JSON_EXTRACT(status, '$.state'))) STORED COMMENT 'state', "
+                + "ADD COLUMN status_ts DATETIME(6) "
+                + "GENERATED ALWAYS AS (CAST(CONVERT_TZ("
+                + "REGEXP_REPLACE(JSON_UNQUOTE(JSON_EXTRACT(status, '$.timestamp')), '[+-][0-9]{2}:[0-9]{2}$|Z$', ''), "
+                + "COALESCE(REGEXP_SUBSTR(JSON_UNQUOTE(JSON_EXTRACT(status, '$.timestamp')), '[+-][0-9]{2}:[0-9]{2}$'), '+00:00'), "
+                + "'+00:00') AS DATETIME(6))) STORED COMMENT 'timestamp', "
+                + "ADD KEY idx_diagnosis_tasks_context_ts (context_id, status_ts DESC, id ASC), "
+                + "ADD KEY idx_diagnosis_tasks_state_ts (status_state, status_ts DESC, id ASC), "
+                + "ADD KEY idx_diagnosis_tasks_ts (status_ts DESC, id ASC);";
+
+        parser.parse(ddl, tables);
+        assertThat(parser.getParsingExceptionsFromWalker()).isEmpty();
+
+        Table table = tables.forTable(null, null, "diagnosis_tasks");
+        assertThat(table).isNotNull();
+        assertThat(table.columnWithName("status_ts")).isNotNull();
+        assertThat(table.columnWithName("status_state")).isNotNull();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3080")
+    void shouldParseEmptyHexadecimalLiteral() {
+        final String ddl = "CREATE TABLE t_default (v VARBINARY(1) DEFAULT X'');"
+                + "ALTER TABLE t_default ADD COLUMN normalized_ref VARBINARY(16) GENERATED ALWAYS AS (IF(v = 'default', X'', v)) VIRTUAL;"
+                + "CREATE TABLE t_control (v VARBINARY(1) DEFAULT X'00');";
+        parser.parse(ddl, tables);
+        assertThat(parser.getParsingExceptionsFromWalker()).isEmpty();
+        assertThat(tables.forTable(null, null, "t_default").columnWithName("normalized_ref")).isNotNull();
+        assertThat(tables.forTable(null, null, "t_control").columnWithName("v")).isNotNull();
+    }
+
     public static class MySqlPtDdlParserWithSimpleTestListener extends MySqlPtAntlrDdlParser {
         MySqlPtDdlParserWithSimpleTestListener(DdlChanges changesListener) {
             this(changesListener, false);
@@ -149,8 +252,17 @@ public class MySqlPtAntlrDdlParserTest
             this(changesListener, includeViews, includeComments, TableFilter.includeAll());
         }
 
+        MySqlPtDdlParserWithSimpleTestListener(DdlChanges changesListener, BinlogConnectorConfig.RealHandlingMode realHandlingMode) {
+            this(changesListener, false, false, TableFilter.includeAll(), realHandlingMode);
+        }
+
         private MySqlPtDdlParserWithSimpleTestListener(DdlChanges changesListener, boolean includeViews, boolean includeComments, TableFilter tableFilter) {
-            super(false, includeViews, includeComments, tableFilter, new MySqlCharsetRegistry());
+            this(changesListener, includeViews, includeComments, tableFilter, BinlogConnectorConfig.RealHandlingMode.DOUBLE);
+        }
+
+        private MySqlPtDdlParserWithSimpleTestListener(DdlChanges changesListener, boolean includeViews, boolean includeComments, TableFilter tableFilter,
+                                                       BinlogConnectorConfig.RealHandlingMode realHandlingMode) {
+            super(false, includeViews, includeComments, tableFilter, new MySqlCharsetRegistry(), realHandlingMode);
             this.ddlChanges = changesListener;
         }
     }

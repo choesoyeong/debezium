@@ -27,6 +27,18 @@ public class RowIdCodec {
         }
     }
 
+    /**
+     * A ROW_ID is composed of 18 characters, which adhere to the following rules:
+     * Format: OOOOOOFFFBBBBBBRRR
+     * OOOOOO - 6 characters - represents the data object number (never zero)
+     * FFF - 3 characters - represents the relative file number (never zero)
+     * BBBBBB - 6 characters - represents the block number (rows are never in the header, which is 0 block)
+     * RRR - 3 characters - row number in the block
+     *
+     * So a string that ends with 12 A characters represents file=0, block=0, row=0,
+     * which is effectively impossible for a row location inside any Oracle database file.
+     */
+    public static final String EMPTY_ROW_ID_SUFFIX = "AAAAAAAAAAAA";
     public static final Packed EMPTY_ROW_ID = RowIdCodec.encode("AAAAAAAAAAAAAAAAAA");
 
     private RowIdCodec() {
@@ -60,6 +72,19 @@ public class RowIdCodec {
         }
 
         return new Packed(high, low);
+    }
+
+    /**
+     * Returns whether the packed ROWID ends in {@link #EMPTY_ROW_ID_SUFFIX}: it has no row location, as the
+     * {@code ROW_ID} of a row on a LOB segment, which carries only the segment's data object number.
+     *
+     * @param high the high register of the packed representation
+     * @param low the low register of the packed representation
+     * @return {@code true} if the last 12 characters are all {@code A}, which encodes as zero
+     */
+    public static boolean hasEmptyRowLocation(long high, long low) {
+        // The last 12 characters are the lowest 72 bits: all of low and the lowest 8 bits of high
+        return low == 0 && (high & 0xFF) == 0;
     }
 
     /**

@@ -18,8 +18,13 @@ import jakarta.validation.constraints.NotNull;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import io.debezium.connector.oracle.antlr.OracleDdlParser;
+import io.debezium.connector.oracle.jdbc.OracleDatabaseSettings;
+import io.debezium.connector.oracle.relational.OracleColumn;
+import io.debezium.connector.oracle.relational.OracleRelationalMetadataFactory;
+import io.debezium.connector.oracle.relational.OracleTable;
 import io.debezium.connector.oracle.util.TestHelper;
 import io.debezium.doc.FixFor;
 import io.debezium.relational.Column;
@@ -30,6 +35,9 @@ import io.debezium.relational.ddl.DdlChanges;
 import io.debezium.relational.ddl.DdlParserListener;
 import io.debezium.text.ParsingException;
 import io.debezium.util.IoUtil;
+
+import oracle.jdbc.OracleTypes;
+import oracle.sql.CharacterSet;
 
 /**
  * This is the test suite for Oracle Antlr parser unit testing
@@ -46,7 +54,7 @@ public class OracleDdlParserTest {
     void setUp() {
         final OracleConnectorConfig config = new OracleConnectorConfig(TestHelper.defaultConfig().build());
         parser = new OracleDdlParser(true, null, config.getTableFilters().dataCollectionFilter());
-        tables = new Tables();
+        tables = new Tables(false, config);
     }
 
     @Test
@@ -276,9 +284,9 @@ public class OracleDdlParserTest {
         parser.setCurrentDatabase(PDB_NAME);
         parser.setCurrentSchema("SCOTT");
 
-        Table table = Table.editor()
+        Table table = OracleRelationalMetadataFactory.INSTANCE.tableEditor()
                 .tableId(new TableId(PDB_NAME, "SCOTT", "T_DBZ_TEST1"))
-                .addColumn(Column.editor().name("ID").create())
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("ID").create())
                 .create();
         tables.overwriteTable(table);
 
@@ -292,6 +300,8 @@ public class OracleDdlParserTest {
         assertThat(eventTypes).containsExactly(DdlParserListener.EventType.ALTER_TABLE);
 
         table = tables.forTable(new TableId(PDB_NAME, "SCOTT", "T_DBZ_TEST1"));
+        assertThat(table).isInstanceOf(OracleTable.class);
+        assertThat(table.columns()).allMatch(OracleColumn.class::isInstance);
         List<String> columnNames = table.retrieveColumnNames();
         assertThat(columnNames).contains("ID", "T_VARCHAR2");
         assertThat(table.columnWithName("T_VARCHAR2").typeName()).isEqualTo("VARCHAR2");
@@ -304,10 +314,10 @@ public class OracleDdlParserTest {
         parser.setCurrentDatabase(PDB_NAME);
         parser.setCurrentSchema("SCOTT");
 
-        Table table = Table.editor()
+        Table table = OracleRelationalMetadataFactory.INSTANCE.tableEditor()
                 .tableId(new TableId(PDB_NAME, "SCOTT", "T_DBZ_TEST1"))
-                .addColumn(Column.editor().name("ID").create())
-                .addColumn(Column.editor().name("T_VARCHAR2").type("VARCHAR2").length(10).create())
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("ID").create())
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("T_VARCHAR2").type("VARCHAR2").length(10).create())
                 .create();
         tables.overwriteTable(table);
 
@@ -321,6 +331,8 @@ public class OracleDdlParserTest {
         assertThat(eventTypes).containsExactly(DdlParserListener.EventType.ALTER_TABLE);
 
         table = tables.forTable(new TableId(PDB_NAME, "SCOTT", "T_DBZ_TEST1"));
+        assertThat(table).isInstanceOf(OracleTable.class);
+        assertThat(table.columns()).allMatch(OracleColumn.class::isInstance);
         List<String> columnNames = table.retrieveColumnNames();
         assertThat(columnNames).contains("ID", "T_VARCHAR2");
         assertThat(table.columnWithName("T_VARCHAR2").typeName()).isEqualTo("VARCHAR2");
@@ -333,10 +345,10 @@ public class OracleDdlParserTest {
         parser.setCurrentDatabase(PDB_NAME);
         parser.setCurrentSchema("SCOTT");
 
-        Table table = Table.editor()
+        Table table = OracleRelationalMetadataFactory.INSTANCE.tableEditor()
                 .tableId(new TableId(PDB_NAME, "SCOTT", "T_DBZ_TEST1"))
-                .addColumn(Column.editor().name("ID").create())
-                .addColumn(Column.editor().name("T_VARCHAR2").type("VARCHAR2").length(10).create())
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("ID").create())
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("T_VARCHAR2").type("VARCHAR2").length(10).create())
                 .create();
         tables.overwriteTable(table);
 
@@ -350,6 +362,8 @@ public class OracleDdlParserTest {
         assertThat(eventTypes).containsExactly(DdlParserListener.EventType.ALTER_TABLE);
 
         table = tables.forTable(new TableId(PDB_NAME, "SCOTT", "T_DBZ_TEST1"));
+        assertThat(table).isInstanceOf(OracleTable.class);
+        assertThat(table.columns()).allMatch(OracleColumn.class::isInstance);
         List<String> columnNames = table.retrieveColumnNames();
         assertThat(columnNames).contains("ID");
     }
@@ -384,6 +398,42 @@ public class OracleDdlParserTest {
         assertThat(table.columnWithName("ID").length()).isEqualTo(38);
         assertThat(table.columnWithName("ID").scale().get()).isEqualTo(0);
         assertThat(table.columnWithName("ID").isOptional()).isTrue();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2853")
+    public void shouldParseNumberAsteriskWithScale() throws Exception {
+        parser.setCurrentDatabase(PDB_NAME);
+        parser.setCurrentSchema("SCOTT");
+
+        String SQL = "CREATE TABLE \"SCOTT\".\"ASTERISK_SCALE_TEST\" (ID NUMBER(*,8), ID2 NUMBER(*,-2), ID3 NUMBER(*), ID4 NUMBER(10,-2))";
+
+        DdlChanges changes = parser.parse(SQL, tables);
+        List<DdlParserListener.EventType> eventTypes = getEventTypesFromChanges(changes);
+        assertThat(eventTypes).containsExactly(DdlParserListener.EventType.CREATE_TABLE);
+
+        Table table = tables.forTable(new TableId(PDB_NAME, "SCOTT", "ASTERISK_SCALE_TEST"));
+        assertThat(table.columnWithName("ID").length()).isEqualTo(38);
+        assertThat(table.columnWithName("ID").scale().get()).isEqualTo(8);
+        assertThat(table.columnWithName("ID2").length()).isEqualTo(38);
+        assertThat(table.columnWithName("ID2").scale().get()).isEqualTo(-2);
+        assertThat(table.columnWithName("ID3").length()).isEqualTo(38);
+        assertThat(table.columnWithName("ID3").scale().get()).isEqualTo(0);
+        assertThat(table.columnWithName("ID4").length()).isEqualTo(10);
+        assertThat(table.columnWithName("ID4").scale().get()).isEqualTo(-2);
+
+        // Reset changes
+        changes.reset();
+
+        SQL = "ALTER TABLE \"SCOTT\".\"ASTERISK_SCALE_TEST\" MODIFY (ID3 NUMBER(*,4));";
+
+        changes = parser.parse(SQL, tables);
+        eventTypes = getEventTypesFromChanges(changes);
+        assertThat(eventTypes).containsExactly(DdlParserListener.EventType.ALTER_TABLE);
+
+        table = tables.forTable(new TableId(PDB_NAME, "SCOTT", "ASTERISK_SCALE_TEST"));
+        assertThat(table.columnWithName("ID3").length()).isEqualTo(38);
+        assertThat(table.columnWithName("ID3").scale().get()).isEqualTo(4);
     }
 
     @Test
@@ -590,6 +640,271 @@ public class OracleDdlParserTest {
         assertThatThrownBy(() -> parser.parse("ALTER TABLE \"SCOTT\".\"TEST\" ADD (id_org_id as (org_id || '-' || id) virtual)", tables))
                 .isInstanceOf(ParsingException.class)
                 .hasMessageContaining("trying to add a virtual column in ORCLPDB1.SCOTT.TEST table: virtual columns are not supported.");
+    }
+
+    @Test
+    @FixFor("dbz#2656")
+    void shouldParseXmlTypeColumns() {
+        parser.setCurrentDatabase(PDB_NAME);
+        parser.setCurrentSchema("DEBEZIUM");
+
+        parser.parse("CREATE TABLE " + TABLE_NAME + " ("
+                + "ID numeric(9,0) primary key, "
+                + "COL1 XMLTYPE, "
+                + "COL2 \"SYS\".\"XMLTYPE\", "
+                + "COL3 SYS.XMLTYPE, "
+                + "COL4 \"XMLTYPE\")", tables);
+
+        Table table = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME));
+        assertThat(table.retrieveColumnNames()).containsExactly("ID", "COL1", "COL2", "COL3", "COL4");
+        testColumn(table, "COL1", true, OracleTypes.SQLXML, "XMLTYPE", -1, null, true, null);
+        testColumn(table, "COL2", true, OracleTypes.SQLXML, "XMLTYPE", -1, null, true, null);
+        testColumn(table, "COL3", true, OracleTypes.SQLXML, "XMLTYPE", -1, null, true, null);
+        testColumn(table, "COL4", true, OracleTypes.SQLXML, "XMLTYPE", -1, null, true, null);
+
+        parser.parse("ALTER TABLE " + TABLE_NAME + " ADD (COL5 \"SYS\".\"XMLTYPE\")", tables);
+
+        table = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME));
+        testColumn(table, "COL5", true, OracleTypes.SQLXML, "XMLTYPE", -1, null, true, null);
+    }
+
+    @Test
+    @FixFor("dbz#2656")
+    void shouldNotResolveUnrecognizedObjectTypeColumn() {
+        parser.setCurrentDatabase(PDB_NAME);
+        parser.setCurrentSchema("DEBEZIUM");
+
+        parser.parse("CREATE TABLE " + TABLE_NAME + " ("
+                + "ID numeric(9,0) primary key, "
+                + "COL1 \"MYSCHEMA\".\"MY_TYPE\")", tables);
+
+        // Object types other than MDSYS.SDO_GEOMETRY and SYS.XMLTYPE are left untouched by the
+        // listener, so the column keeps the ColumnEditor defaults rather than a resolved type.
+        Column column = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME)).columnWithName("COL1");
+        assertThat(column.jdbcType()).isEqualTo(Types.INTEGER);
+        assertThat(column.typeName()).isNull();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3179")
+    void shouldParsePartitionValuesWithNullDateAndMixedTypeLiterals() {
+        parser.setCurrentDatabase(PDB_NAME);
+        parser.setCurrentSchema("DEBEZIUM");
+
+        parser.parse("CREATE TABLE T_LIST_NULL (ID NUMBER, D DATE) "
+                + "PARTITION BY LIST (ID) ("
+                + "PARTITION P1 VALUES (1), "
+                + "PARTITION P_NULL VALUES (NULL))", tables);
+
+        parser.parse("CREATE TABLE T_LIST_DATE (ID NUMBER, D DATE) "
+                + "PARTITION BY LIST (D) ("
+                + "PARTITION P1 VALUES (DATE '2020-01-01', DATE '2020-02-01'), "
+                + "PARTITION P2 VALUES (DEFAULT))", tables);
+
+        parser.parse("CREATE TABLE T_LIST_MIXED (ID NUMBER, D DATE) "
+                + "PARTITION BY LIST (ID, D) ("
+                + "PARTITION P1 VALUES ((1, NULL), (2, DATE '2020-01-01')), "
+                + "PARTITION P2 VALUES ((3, TIMESTAMP '2020-01-01 00:00:00')))", tables);
+
+        parser.parse("CREATE TABLE T_RANGE_MIXED (ID NUMBER, D DATE) "
+                + "PARTITION BY RANGE (ID, D) ("
+                + "PARTITION P1 VALUES LESS THAN (1, TIMESTAMP '2020-01-01 00:00:00'), "
+                + "PARTITION P2 VALUES LESS THAN (2, DATE '2021-01-01'), "
+                + "PARTITION P3 VALUES LESS THAN (MAXVALUE, MAXVALUE))", tables);
+
+        for (String tableName : List.of("T_LIST_NULL", "T_LIST_DATE", "T_LIST_MIXED", "T_RANGE_MIXED")) {
+            final Table table = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", tableName));
+            assertThat(table).as(tableName).isNotNull();
+            assertThat(table.retrieveColumnNames()).as(tableName).containsExactly("ID", "D");
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3207")
+    void shouldParseCreateTableWithNestedTableObjectAttribute() {
+        parser.setCurrentDatabase(PDB_NAME);
+        parser.setCurrentSchema("DEBEZIUM");
+
+        parser.parse("create table T_NESTED "
+                + "(Z           NUMBER,   CISEL_ID    NUMBER,   NADR_CISEL  NUMBER,   "
+                + "CISSEL_ID   NUMBER,   NADR_Z      NUMBER,   EXP_DATA KC_EXPDATA_T2)  "
+                + "nested table exp_data.m_expData store as EX001305_00001_DATA ;", tables);
+
+        parser.parse("CREATE TABLE \"T_NESTED_QUOTED\" "
+                + "(\"Z\" NUMBER, \"CISEL_ID\" NUMBER, \"NADR_CISEL\" NUMBER, "
+                + "\"CISSEL_ID\" NUMBER, \"NADR_Z\" NUMBER, \"EXP_DATA\" \"KC_EXPDATA_T2\") "
+                + "NESTED TABLE \"EXP_DATA\".\"M_EXPDATA\" STORE AS \"EXP_DATA_NT\";", tables);
+
+        for (String tableName : List.of("T_NESTED", "T_NESTED_QUOTED")) {
+            final Table table = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", tableName));
+            assertThat(table).as(tableName).isNotNull();
+            assertThat(table.retrieveColumnNames()).as(tableName)
+                    .containsExactly("Z", "CISEL_ID", "NADR_CISEL", "CISSEL_ID", "NADR_Z", "EXP_DATA");
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2794")
+    void shouldResolveOctetLengthFromLengthSemanticsAndCharacterSets() {
+        useParserWithConverters(CharacterSet.AL32UTF8_CHARSET, CharacterSet.AL16UTF16_CHARSET, true);
+
+        parser.parse("CREATE TABLE " + TABLE_NAME + " ("
+                + "ID numeric(9,0) primary key, "
+                + "C1 varchar2(2000 char), "
+                + "C2 varchar2(2000 byte), "
+                + "C3 varchar2(2000), "
+                + "C4 nvarchar2(2000), "
+                + "C5 raw(4000), "
+                + "C6 varchar2(10000 char), "
+                + "C7 varchar(100 char))", tables);
+
+        final Table table = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME));
+        assertOctetLength(table, "ID", Column.UNSET_INT_VALUE);
+        assertOctetLength(table, "C1", 8000);
+        assertOctetLength(table, "C2", 2000);
+        assertOctetLength(table, "C3", 2000);
+        assertOctetLength(table, "C4", 4000);
+        // The byte length is only recorded for the string types that can be extended strings
+        assertOctetLength(table, "C5", Column.UNSET_INT_VALUE);
+        // Oracle limits the byte length to the maximum string size
+        assertOctetLength(table, "C6", 32767);
+        assertOctetLength(table, "C7", 400);
+
+        // The declared length is unchanged and stays in characters
+        assertThat(table.columnWithName("C1").length()).isEqualTo(2000);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2794")
+    void shouldResolveNationalOctetLengthFromNationalCharacterSet() {
+        useParserWithConverters(CharacterSet.AL32UTF8_CHARSET, CharacterSet.UTF8_CHARSET, true);
+
+        parser.parse("CREATE TABLE " + TABLE_NAME + " (ID numeric(9,0) primary key, C1 nvarchar2(2000))", tables);
+
+        assertOctetLength(tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME)), "C1", 6000);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2794")
+    void shouldResolveOctetLengthForMultibyteCharacterSetThatIsNotUnicode() {
+        useParserWithConverters(CharacterSet.ZHS16GBK_CHARSET, CharacterSet.AL16UTF16_CHARSET, true);
+
+        parser.parse("CREATE TABLE " + TABLE_NAME + " (ID numeric(9,0) primary key, C1 varchar2(3000 char), C2 varchar2(3000 byte))", tables);
+
+        final Table table = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME));
+        assertOctetLength(table, "C1", 6000);
+        assertOctetLength(table, "C2", 3000);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2794")
+    void shouldLimitOctetLengthToStandardMaxStringSize() {
+        useParserWithConverters(CharacterSet.AL32UTF8_CHARSET, CharacterSet.AL16UTF16_CHARSET, false);
+
+        parser.parse("CREATE TABLE " + TABLE_NAME + " ("
+                + "ID numeric(9,0) primary key, "
+                + "C1 varchar2(2000 char), "
+                + "C2 nvarchar2(2000), "
+                + "C3 varchar2(500 char))", tables);
+
+        final Table table = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME));
+        assertOctetLength(table, "C1", 4000);
+        assertOctetLength(table, "C2", 4000);
+        assertOctetLength(table, "C3", 2000);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2794")
+    void shouldUpdateOctetLengthWhenColumnIsModified() {
+        useParserWithConverters(CharacterSet.AL32UTF8_CHARSET, CharacterSet.AL16UTF16_CHARSET, true);
+        final TableId tableId = new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME);
+
+        parser.parse("CREATE TABLE " + TABLE_NAME + " (ID numeric(9,0) primary key, C1 varchar2(2000 char))", tables);
+        final Column original = tables.forTable(tableId).columnWithName("C1");
+        assertOctetLength(tables.forTable(tableId), "C1", 8000);
+
+        parser.parse("ALTER TABLE " + TABLE_NAME + " MODIFY (C1 varchar2(2000 byte))", tables);
+        final Column modified = tables.forTable(tableId).columnWithName("C1");
+        assertOctetLength(tables.forTable(tableId), "C1", 2000);
+        // Only the length semantics changed, but that must still be detected as a column change
+        assertThat(modified.length()).isEqualTo(original.length());
+        assertThat(modified).isNotEqualTo(original);
+
+        parser.parse("ALTER TABLE " + TABLE_NAME + " MODIFY (C1 number(9,0))", tables);
+        assertOctetLength(tables.forTable(tableId), "C1", Column.UNSET_INT_VALUE);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2794")
+    void shouldOnlyResolveOctetLengthForColumnsRedefinedByDdl() {
+        // A table recorded without byte lengths, like schema history written by an earlier version
+        parser.setCurrentDatabase(PDB_NAME);
+        parser.setCurrentSchema("DEBEZIUM");
+        parser.parse("CREATE TABLE " + TABLE_NAME + " (ID numeric(9,0) primary key, C1 varchar2(2000 char))", tables);
+
+        useParserWithConverters(CharacterSet.AL32UTF8_CHARSET, CharacterSet.AL16UTF16_CHARSET, true);
+        final TableId tableId = new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME);
+
+        // DDL that does not redefine C1 leaves its byte length unknown
+        parser.parse("ALTER TABLE " + TABLE_NAME + " ADD C2 number(9,0)", tables);
+        assertOctetLength(tables.forTable(tableId), "C1", Column.UNSET_INT_VALUE);
+
+        // Redefining the data type of C1 resolves its byte length
+        parser.parse("ALTER TABLE " + TABLE_NAME + " MODIFY (C1 varchar2(2000 char))", tables);
+        assertOctetLength(tables.forTable(tableId), "C1", 8000);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2794")
+    void shouldUseDatabaseLengthSemanticsWithoutExplicitCharOrByte() {
+        useParserWithConverters(CharacterSet.AL32UTF8_CHARSET, CharacterSet.AL16UTF16_CHARSET, true, true);
+
+        parser.parse("CREATE TABLE " + TABLE_NAME + " ("
+                + "ID numeric(9,0) primary key, "
+                + "C1 varchar2(2000), "
+                + "C2 varchar2(2000 byte), "
+                + "C3 varchar2(2000 char))", tables);
+
+        final Table table = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME));
+        // NLS_LENGTH_SEMANTICS is CHAR, so the length without CHAR or BYTE is in characters
+        assertOctetLength(table, "C1", 8000);
+        assertOctetLength(table, "C2", 2000);
+        assertOctetLength(table, "C3", 8000);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2794")
+    void shouldLeaveOctetLengthUnsetWithoutValueConverters() {
+        parser.setCurrentDatabase(PDB_NAME);
+        parser.setCurrentSchema("DEBEZIUM");
+
+        parser.parse("CREATE TABLE " + TABLE_NAME + " (ID numeric(9,0) primary key, C1 varchar2(2000 char), C2 raw(100))", tables);
+
+        final Table table = tables.forTable(new TableId(PDB_NAME, "DEBEZIUM", TABLE_NAME));
+        assertOctetLength(table, "C1", Column.UNSET_INT_VALUE);
+        assertOctetLength(table, "C2", Column.UNSET_INT_VALUE);
+    }
+
+    private void useParserWithConverters(int databaseCharacterSet, int nationalCharacterSet, boolean extendedStrings) {
+        useParserWithConverters(databaseCharacterSet, nationalCharacterSet, extendedStrings, false);
+    }
+
+    private void useParserWithConverters(int databaseCharacterSet, int nationalCharacterSet, boolean extendedStrings,
+                                         boolean charLengthSemantics) {
+        // The value converters only use the connection to convert timestamps, which the parser never does
+        final OracleConnection connection = Mockito.mock(OracleConnection.class);
+        final OracleDatabaseSettings settings = new OracleDatabaseSettings(CharacterSet.make(databaseCharacterSet),
+                CharacterSet.make(nationalCharacterSet), extendedStrings, charLengthSemantics);
+
+        final OracleConnectorConfig config = new OracleConnectorConfig(TestHelper.defaultConfig().build());
+        parser = new OracleDdlParser(true, config.getAdapter().getValueConverter(config, connection, settings),
+                config.getTableFilters().dataCollectionFilter());
+        parser.setCurrentDatabase(PDB_NAME);
+        parser.setCurrentSchema("DEBEZIUM");
+    }
+
+    private static void assertOctetLength(Table table, String columnName, int expected) {
+        assertThat(table.columnWithName(columnName).unwrap(OracleColumn.class).octetLength()).as(columnName).isEqualTo(expected);
     }
 
     private List<DdlParserListener.EventType> getEventTypesFromChanges(DdlChanges changes) {

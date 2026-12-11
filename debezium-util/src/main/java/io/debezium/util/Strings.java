@@ -159,7 +159,7 @@ public final class Strings {
      * @return the list of objects included in the list; never null
      */
     public static <T> List<T> listOfTrimmed(String input, char delimiter, Function<String, T> factory) {
-        return listOf(input, (str) -> str.split("[" + delimiter + "]"), factory, true);
+        return listOf(input, (str) -> split(str, delimiter), factory, true);
     }
 
     /**
@@ -171,7 +171,7 @@ public final class Strings {
      * @return the set of objects included in the list; never null
      */
     public static <T> Set<T> setOf(String input, char delimiter, Function<String, T> factory) {
-        return setOf(input, (str) -> str.split("[" + delimiter + "]"), factory);
+        return setOf(input, (str) -> split(str, delimiter), factory);
     }
 
     /**
@@ -183,7 +183,11 @@ public final class Strings {
      * @return the set of objects included in the list; never null
      */
     public static <T> Set<T> setOfTrimmed(String input, char delimiter, Function<String, T> factory) {
-        return setOfTrimmed(input, (str) -> str.split("[" + delimiter + "]"), factory);
+        return setOfTrimmed(input, (str) -> split(str, delimiter), factory);
+    }
+
+    private static String[] split(String str, char delimiter) {
+        return str.split(Pattern.quote(String.valueOf(delimiter)));
     }
 
     /**
@@ -501,10 +505,10 @@ public final class Strings {
      * Justify the contents of the string.
      *
      * @param justify the way in which the string is to be justified
-     * @param str the string to be right justified; if null, an empty string is used
+     * @param str the string to be justified; if null, an empty string is used
      * @param width the desired width of the string; must be positive
      * @param padWithChar the character to use for padding, if needed
-     * @return the right justified string
+     * @return the justified string
      */
     public static String justify(Justify justify,
                                  String str,
@@ -608,10 +612,10 @@ public final class Strings {
      * and end of the string such that the length is that specified; one additional padding character is prepended if required.
      * All leading and trailing whitespace is removed before centering.
      *
-     * @param str the string to be left justified; if null, an empty string is used
+     * @param str the string to be centered; if null, an empty string is used
      * @param width the desired width of the string; must be positive
      * @param padWithChar the character to use for padding, if needed
-     * @return the left justified string
+     * @return the centered string
      * @see #setLength(String, int, char)
      */
     public static String justifyCenter(String str,
@@ -672,7 +676,7 @@ public final class Strings {
     /**
      * Parse the supplied string as a number.
      *
-     * @param value the string representation of a integer value
+     * @param value the string representation of a number
      * @return the number, or {@code null} if the value is not a number
      */
     public static Number asNumber(String value) {
@@ -681,8 +685,14 @@ public final class Strings {
 
     /**
      * Parse the supplied string as a number.
+     * <p>
+     * Integral values are returned as the narrowest of {@link Short}, {@link Integer}, {@link Long} or {@link BigInteger}.
+     * Other values are returned as the narrowest of {@link Float}, {@link Double} or {@link BigDecimal} that represents
+     * the value exactly, so values that would overflow, underflow or lose precision as a {@code Float} are widened.
+     * {@code NaN}, infinities and hexadecimal floating point literals are returned as a {@code Float} if exactly
+     * representable, otherwise as a {@code Double}.
      *
-     * @param value the string representation of a integer value
+     * @param value the string representation of a number
      * @param defaultValueProvider the function that returns a value to be used when the string value is null or cannot be parsed
      *            as a number; may be null if no default value is to be used
      * @return the number, or {@code null} if the value is not a number and no default value is supplied
@@ -702,23 +712,12 @@ public final class Strings {
                     }
                     catch (NumberFormatException e3) {
                         try {
-                            return Float.valueOf(value);
+                            return new BigInteger(value);
                         }
                         catch (NumberFormatException e4) {
-                            try {
-                                return Double.valueOf(value);
-                            }
-                            catch (NumberFormatException e5) {
-                                try {
-                                    return new BigInteger(value);
-                                }
-                                catch (NumberFormatException e6) {
-                                    try {
-                                        return new BigDecimal(value);
-                                    }
-                                    catch (NumberFormatException e7) {
-                                    }
-                                }
+                            final var number = asFloatingPointNumber(value);
+                            if (number != null) {
+                                return number;
                             }
                         }
                     }
@@ -728,10 +727,60 @@ public final class Strings {
         return defaultValueProvider != null ? defaultValueProvider.get() : null;
     }
 
+    private static Number asFloatingPointNumber(String value) {
+        final float f;
+        final double d;
+        try {
+            f = Float.parseFloat(value);
+            d = Double.parseDouble(value);
+        }
+        catch (NumberFormatException e) {
+            return null;
+        }
+
+        final var decimal = asBigDecimal(value);
+        if (decimal == null) {
+            // NaN, Infinity, or a hexadecimal literal, none of which BigDecimal can parse
+            if (Float.isNaN(f) || Double.isInfinite(d) || (double) f == d) {
+                return f;
+            }
+            return d;
+        }
+        if (isNormalOrZero(f) && new BigDecimal(Float.toString(f)).compareTo(decimal) == 0) {
+            return f;
+        }
+        if (isNormalOrZero(d) && new BigDecimal(Double.toString(d)).compareTo(decimal) == 0) {
+            return d;
+        }
+        return decimal;
+    }
+
+    private static BigDecimal asBigDecimal(String value) {
+        // mirror Float.valueOf, which trims whitespace and accepts a trailing type suffix
+        var normalized = value.trim();
+        if (!normalized.isEmpty() && "fFdD".indexOf(normalized.charAt(normalized.length() - 1)) >= 0) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        try {
+            return new BigDecimal(normalized);
+        }
+        catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static boolean isNormalOrZero(float value) {
+        return value == 0.0f || (Float.isFinite(value) && Math.abs(value) >= Float.MIN_NORMAL);
+    }
+
+    private static boolean isNormalOrZero(double value) {
+        return value == 0.0d || (Double.isFinite(value) && Math.abs(value) >= Double.MIN_NORMAL);
+    }
+
     /**
-     * Parse the supplied string as a integer value.
+     * Parse the supplied string as an integer value.
      *
-     * @param value the string representation of a integer value
+     * @param value the string representation of an integer value
      * @param defaultValue the value to return if the string value is null or cannot be parsed as an int
      * @return the int value
      */
@@ -855,13 +904,17 @@ public final class Strings {
      * @return the readable duration.
      */
     public static String duration(long durationInMillis) {
-        long seconds = durationInMillis / 1000;
+        boolean negative = durationInMillis < 0;
+        long seconds = Math.abs(durationInMillis / 1000);
         long s = seconds % 60;
         long m = (seconds / 60) % 60;
         long h = (seconds / (60 * 60));
-        long q = durationInMillis % 1000;
+        long q = Math.abs(durationInMillis % 1000);
 
-        StringBuilder result = new StringBuilder(15);
+        StringBuilder result = new StringBuilder(16);
+        if (negative) {
+            result.append("-");
+        }
 
         if (h < 10) {
             result.append("0");
@@ -968,6 +1021,10 @@ public final class Strings {
      * @return the function that will replace variables in supplied strings; never null
      */
     public static String replaceVariables(String value, Function<String, String> replacementsByVariableName) {
+        return replaceVariables(value, replacementsByVariableName, Collections.emptySet());
+    }
+
+    private static String replaceVariables(String value, Function<String, String> replacementsByVariableName, Set<String> resolvingVariables) {
         if (value == null || value.trim().length() == 0) {
             return value;
         }
@@ -984,7 +1041,7 @@ public final class Strings {
         // substitution
         while (startName != -1) {
             String defaultValue = null;
-            int endName = sb.indexOf(CURLY_SUFFIX, startName);
+            int endName = findMatchingClosingBrace(sb, startName);
             if (endName == -1) {
                 // if no suffix can be found, then this variable was probably defined incorrectly
                 // but return what there is at this point
@@ -992,49 +1049,82 @@ public final class Strings {
             }
 
             String varString = sb.substring(startName + 2, endName);
-            if (varString.indexOf(DEFAULT_DELIM) > -1) {
-                List<String> defaults = split(varString, DEFAULT_DELIM);
-
-                // get the property(s) variables that are defined left of the default delimiter.
-                varString = defaults.get(0);
-
-                // if the default is defined, then capture in case none of the other properties are found
-                if (defaults.size() == 2) {
-                    defaultValue = defaults.get(1);
-                }
+            int delimIndex = findFirstTopLevelColon(varString);
+            if (delimIndex > -1) {
+                defaultValue = varString.substring(delimIndex + 1);
+                varString = varString.substring(0, delimIndex);
             }
 
             String constValue = null;
             // split the property(s) based VAR_DELIM, when multiple property options are defined
             List<String> vars = split(varString, VAR_DELIM);
             for (final String var : vars) {
+                if (resolvingVariables.contains(var)) {
+                    // Prevent circular expansion
+                    continue;
+                }
                 constValue = replacementsByVariableName.apply(var);
 
                 // the first found property is the value to be substituted
                 if (constValue != null) {
+                    Set<String> nextResolving = new HashSet<>(resolvingVariables);
+                    nextResolving.add(var);
+                    constValue = replaceVariables(constValue, replacementsByVariableName, nextResolving);
                     break;
                 }
             }
 
             // if no property is found to substitute, then use the default value, if defined
             if (constValue == null && defaultValue != null) {
-                constValue = defaultValue;
+                constValue = replaceVariables(defaultValue, replacementsByVariableName, resolvingVariables);
             }
 
             if (constValue != null) {
                 sb = sb.replace(startName, endName + 1, constValue);
-                // Checking for another constants
-                startName = sb.indexOf(CURLY_PREFIX);
-
+                // Continue scanning afterward
+                startName = sb.indexOf(CURLY_PREFIX, startName + constValue.length());
             }
             else {
                 // continue to try to substitute for other properties so that all defined variables
                 // are tried to be substituted for
-                startName = sb.indexOf(CURLY_PREFIX, endName);
+                startName = sb.indexOf(CURLY_PREFIX, endName + 1);
             }
         }
         return sb.toString();
+    }
 
+    private static int findMatchingClosingBrace(StringBuilder sb, int startName) {
+        int depth = 0;
+        for (int i = startName; i < sb.length(); i++) {
+            if (i + 1 < sb.length() && sb.charAt(i) == '$' && sb.charAt(i + 1) == '{') {
+                depth++;
+                i++;
+            }
+            else if (sb.charAt(i) == '}') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static int findFirstTopLevelColon(String str) {
+        int depth = 0;
+        for (int i = 0; i < str.length(); i++) {
+            if (i + 1 < str.length() && str.charAt(i) == '$' && str.charAt(i + 1) == '{') {
+                depth++;
+                i++;
+            }
+            else if (str.charAt(i) == '}') {
+                depth--;
+            }
+            else if (str.charAt(i) == ':' && depth == 0) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**
@@ -1188,7 +1278,7 @@ public final class Strings {
      *
      * @param str    The string to get the begin from
      * @param length The length of the string to return
-     * @return {@code null}, if the given string is {@code null}, the first first
+     * @return {@code null}, if the given string is {@code null}, the first
      *         {@code length} characters of that string otherwise. If the string is
      *         shorter than the given number of characters, the string itself will
      *         be returned.
@@ -1225,9 +1315,17 @@ public final class Strings {
      * @return original string with sensitive data masked
      */
     public static String mask(String original, String mask, String... sensitives) {
+        if (original == null) {
+            return null;
+        }
+        if (sensitives == null || sensitives.length == 0) {
+            return original;
+        }
+        String replacement = mask != null ? mask : "***";
         return Arrays.stream(sensitives)
                 .filter(Objects::nonNull)
-                .reduce(original, (masked, sensitive) -> masked.replace(sensitive, "***"));
+                .filter(s -> !s.isEmpty())
+                .reduce(original, (masked, sensitive) -> masked.replace(sensitive, replacement));
     }
 
     private Strings() {
@@ -1289,15 +1387,16 @@ public final class Strings {
             return "";
         }
 
-        String[] words = input.split("[._]+");
+        String[] words = java.util.Arrays.stream(input.split("[._]+"))
+                .filter(s -> !s.isEmpty())
+                .toArray(String[]::new);
         if (words.length == 0) {
             return ""; // Handle edge case where input contains only separators
         }
 
         return java.util.stream.IntStream.range(0, words.length)
-                .filter(i -> !words[i].isEmpty()) // Skip empty segments caused by consecutive separators
                 .mapToObj(i -> i == 0
-                        ? words[i].toLowerCase() // Ensure the first word starts with lowercase
+                        ? words[i].toLowerCase(Locale.ROOT) // Ensure the first word starts with lowercase
                         : capitalizeFirstLetter(words[i])) // Capitalize the first letter of subsequent words
                 .collect(java.util.stream.Collectors.joining());
     }
@@ -1312,7 +1411,7 @@ public final class Strings {
         if (word.isEmpty()) {
             return "";
         }
-        return Character.toUpperCase(word.charAt(0)) + word.substring(1).toLowerCase();
+        return Character.toUpperCase(word.charAt(0)) + word.substring(1).toLowerCase(Locale.ROOT);
     }
 
     /**
@@ -1347,8 +1446,9 @@ public final class Strings {
         if (name == null) {
             return null;
         }
-        // Combine all rules into a single regular expression
-        return name.replaceAll("([a-z])([A-Z])|([a-zA-Z])([0-9])|([0-9])([a-zA-Z])|\\.", "$1$3$5_$2$4$6")
+        // Combine all rules into a single regular expression; the boundaries are zero-width lookarounds
+        // so a character shared by two boundaries (e.g. the "1" in "line1Address") is not consumed by the first one
+        return name.replaceAll("(?<=[a-z])(?=[A-Z])|(?<=[a-zA-Z])(?=[0-9])|(?<=[0-9])(?=[a-zA-Z])|\\.", "_")
                 .toLowerCase(Locale.ROOT);
     }
 

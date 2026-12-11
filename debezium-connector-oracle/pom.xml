@@ -3,7 +3,7 @@
     <parent>
         <groupId>io.debezium</groupId>
         <artifactId>debezium-parent</artifactId>
-        <version>3.7.0-SNAPSHOT</version>
+        <version>3.8.0-SNAPSHOT</version>
         <relativePath>../debezium-parent/pom.xml</relativePath>
     </parent>
     <modelVersion>4.0.0</modelVersion>
@@ -38,6 +38,12 @@
             <scope>provided</scope>
         </dependency>
         <dependency>
+            <!-- Seals the heap transaction buffer's payload chunks; Kafka clients bring it at runtime -->
+            <groupId>at.yawk.lz4</groupId>
+            <artifactId>lz4-java</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
             <scope>provided</scope>
@@ -58,10 +64,6 @@
         <dependency>
             <groupId>org.infinispan</groupId>
             <artifactId>infinispan-client-hotrod</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.infinispan.protostream</groupId>
-            <artifactId>protostream-processor</artifactId>
         </dependency>
         <dependency>
             <groupId>org.infinispan</groupId>
@@ -242,6 +244,7 @@
         <log.mining.buffer.type.name>memory</log.mining.buffer.type.name>
         <log.mining.read.only.mode>false</log.mining.read.only.mode>
         <version.oracle.server>19.3.0</version.oracle.server>
+        <streaming.min.connected.ms>0</streaming.min.connected.ms>
 
         <!--
         Ehcache-specific dependency version overrides.
@@ -313,21 +316,13 @@
                     <testExcludes>
                         <exclude>**/io/debezium/connector/oracle/xstream/**</exclude>
                     </testExcludes>
-                    <!-- necessary for compilers > 22 -->
-                    <annotationProcessorPaths combine.children="append">
-                        <annotationProcessorPath>
-                            <groupId>org.infinispan.protostream</groupId>
-                            <artifactId>protostream-processor</artifactId>
-                            <version>${version.infinispan.protostream}</version>
-                        </annotationProcessorPath>
-                    </annotationProcessorPaths>
                 </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
-                    <argLine>-Djavax.xml.parsers.SAXParserFactory=com.sun.org.apache.xerces.internal.jaxp.SAXParserFactoryImpl</argLine>
+                    <argLine>@{argLine} -Djavax.xml.parsers.SAXParserFactory=com.sun.org.apache.xerces.internal.jaxp.SAXParserFactoryImpl</argLine>
                     <systemPropertyVariables combine.children="append">
                         <database.connection.adapter>${adapter.name}</database.connection.adapter>
                         <log.mining.buffer.type>${log.mining.buffer.type.name}</log.mining.buffer.type>
@@ -356,13 +351,14 @@
                     <skipTests>${skipITs}</skipTests>
                     <enableAssertions>true</enableAssertions>
                     <forkCount>0</forkCount>
-                    <argLine>-Djava.library.path=${instantclient.dir} -Ddebezium.embedded.shutdown.pause.before.interrupt.ms=20000</argLine>
+                    <argLine>@{argLine} -Djava.library.path=${instantclient.dir} -Ddebezium.embedded.shutdown.pause.before.interrupt.ms=20000</argLine>
                     <systemPropertyVariables>
                         <database.connection.adapter>${adapter.name}</database.connection.adapter>
                         <log.mining.buffer.type>${log.mining.buffer.type.name}</log.mining.buffer.type>
                         <internal.log.mining.read.only>${log.mining.read.only.mode}</internal.log.mining.read.only>
                         <javax.xml.parsers.SAXParserFactory>com.sun.org.apache.xerces.internal.jaxp.SAXParserFactoryImpl</javax.xml.parsers.SAXParserFactory>
                         <version.oracle.server>${version.oracle.server}</version.oracle.server>
+                        <debezium.test.streaming.min.connected.ms>${streaming.min.connected.ms}</debezium.test.streaming.min.connected.ms>
                     </systemPropertyVariables>
                     <runOrder>${runOrder}</runOrder>
                 </configuration>
@@ -446,6 +442,9 @@
             <properties>
                 <!-- Point (3) enables the xstream adapter for tests -->
                 <adapter.name>xstream</adapter.name>
+                <!-- XStream restarts its capture right after every attach; a detach during that restart
+                     can stall the next attach for 80 seconds, so tests keep a connector attached this long -->
+                <streaming.min.connected.ms>5000</streaming.min.connected.ms>
             </properties>
             <activation>
                 <activeByDefault>false</activeByDefault>

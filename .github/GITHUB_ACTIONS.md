@@ -24,9 +24,11 @@ Debezium defines several top-level workflows, but there are two that define the 
 The workflow `debezium-workflow-pr.yml` defines the behavior to execute when a pull request is opened.
 This top-level workflow is designed to use as many runners that are available for the organization. 
 
-### Pushes
+### Branch builds
 
-The workflow `debezium-workflow-push.yml` defines the behavior to execute when a commit is pushed to the repository.
+The workflow `debezium-workflow-build.yml` builds and tests a single branch.
+It is not triggered by pushes; instead, `debezium-workflow-scheduled.yml` runs daily at 00:00 UTC and dispatches it for `main` and for every `<major>.<minor>` branch with a commit in the last 7 days.
+When all jobs complete, the result is posted to the `dev` stream on Zulip.
 This top-level workflow is designed to consume fewer runners, maximizing those available to pull requests while also allowing the push tests to be completed in a reasonable period of time.
 
 ## Callable workflows
@@ -54,7 +56,7 @@ You can see an example here:
       needs.file_changes.outputs.debezium-testing-changed == 'true' }}
     uses: ./.github/workflows/connector-mariadb-workflow.yml
     with:
-      maven-cache-key: maven-debezium-test-build
+      maven-cache-key: maven-debezium-test-push-build
 ```
 
 If the job does not require a matrix strategy, then you would define the job with an inline step that uses a defined action from the `.github/actions` directory.
@@ -74,7 +76,7 @@ You can see an example here:
         uses: actions/checkout@v4
       - uses: ./.github/actions/build-debezium-sqlserver
         with:
-          maven-cache-key: maven-debezium-test-build-${{ hashFiles('**/pom.xml') }}
+          maven-cache-key: maven-debezium-test-push-build-${{ hashFiles('**/pom.xml') }}
 ```
 
 Conceptually, the idea is to drive as much down into a GitHub action in `.github/actions` as possible.

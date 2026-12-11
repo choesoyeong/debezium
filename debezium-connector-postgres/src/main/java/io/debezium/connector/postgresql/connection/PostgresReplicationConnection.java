@@ -44,6 +44,7 @@ import org.slf4j.LoggerFactory;
 import io.debezium.DebeziumException;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
+import io.debezium.connector.postgresql.PostgresErrorHandler;
 import io.debezium.connector.postgresql.PostgresSchema;
 import io.debezium.connector.postgresql.ReplicaIdentityMapper;
 import io.debezium.connector.postgresql.TypeRegistry;
@@ -88,8 +89,12 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
     private final Properties streamParams;
 
     private Lsn defaultStartingPos;
+    private Lsn slotLatestFlushedLsn;
+    private Lsn serverWalEndLsn;
     private SlotCreationResult slotCreationInfo;
     private boolean hasInitedSlot;
+    private boolean hasCheckedOffsetAgainstSlot;
+    private boolean offsetSlotMismatchDetected;
 
     private final Optional<ReplicaIdentityMapper> replicaIdentityMapper;
 
@@ -640,6 +645,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                 LOGGER.debug("received latest xlogpos '{}'", xlogpos);
                 return Lsn.valueOf(xlogpos);
             });
+            this.serverWalEndLsn = xlogStart;
 
             if (slotCreationInfo != null) {
                 this.defaultStartingPos = slotCreationInfo.startLsn();
@@ -650,6 +656,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
             }
             else {
                 Lsn latestFlushedLsn = slotInfo.latestFlushedLsn();
+                this.slotLatestFlushedLsn = latestFlushedLsn;
                 this.defaultStartingPos = latestFlushedLsn.compareTo(xlogStart) < 0 ? latestFlushedLsn : xlogStart;
                 if (LOGGER.isDebugEnabled()) {
                     LOGGER.debug("found previous flushed LSN '{}'", latestFlushedLsn);
@@ -721,6 +728,12 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         initConnection();
 
         connect();
+
+        if (!hasCheckedOffsetAgainstSlot) {
+            hasCheckedOffsetAgainstSlot = true;
+            warnIfOffsetMismatchesSlot(offset);
+        }
+
         if (shouldIgnoreExistingOffsetPosition(offset)) {
             offset = defaultStartingPos;
         }
@@ -741,6 +754,15 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                 return createReplicationStream(lsn, walPosition);
             }
             catch (Exception e) {
+                // dbz#2430: neither an invalidated slot nor a permanent error can succeed on retry, so fail fast
+                if (PostgresErrorHandler.isPrerequisiteStateError(e)) {
+                    throw new DebeziumException(String.format("Cannot start streaming from replication slot '%s' because prerequisite state is not met: %s",
+                            slotName, e.getMessage()), e);
+                }
+                if (PostgresErrorHandler.isPermanentError(e)) {
+                    throw new DebeziumException("Failed to start replication stream due to a non-retriable error", e);
+                }
+
                 String message = "Failed to start replication stream at " + lsn;
                 if (++tryCount > maxRetries) {
                     if (e.getMessage().matches(".*replication slot .* is active.*")) {
@@ -755,6 +777,35 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                 }
             }
         }
+    }
+
+    private void warnIfOffsetMismatchesSlot(Lsn offset) {
+        if (offset == null || !offset.isValid()) {
+            return;
+        }
+        // With driver keepalive flushing, the slot routinely moves past the stored offset while the connector
+        // is idle without any change being skipped, so a slot ahead of the offset is not a mismatch there.
+        if (slotLatestFlushedLsn != null && slotLatestFlushedLsn.isValid() && slotLatestFlushedLsn.compareTo(offset) > 0
+                && !connectorConfig.offsetSeekToSlotOnStart()
+                && connectorConfig.getLsnFlushMode() != PostgresConnectorConfig.LsnFlushMode.CONNECTOR_AND_DRIVER) {
+            offsetSlotMismatchDetected = true;
+            LOGGER.warn("The replication slot '{}' has confirmed flushed LSN '{}', which is past the stored offset LSN '{}'. "
+                    + "Changes between these positions will not be streamed again, and the search for the WAL resume position may wait "
+                    + "until the next transaction is written to the WAL. Review the '{}' setting if the slot should be trusted.",
+                    slotName, slotLatestFlushedLsn, offset, PostgresConnectorConfig.OFFSET_SLOT_MISMATCH_STRATEGY.name());
+        }
+        if (serverWalEndLsn != null && serverWalEndLsn.isValid() && offset.compareTo(serverWalEndLsn) > 0) {
+            offsetSlotMismatchDetected = true;
+            LOGGER.warn("The stored offset LSN '{}' is past the current WAL position '{}' of the server. "
+                    + "The database or the replication slot '{}' may have been restored or recreated. "
+                    + "Streaming will not resume until the server's WAL position passes the stored offset LSN. Review the '{}' setting.",
+                    offset, serverWalEndLsn, slotName, PostgresConnectorConfig.OFFSET_SLOT_MISMATCH_STRATEGY.name());
+        }
+    }
+
+    @Override
+    public boolean isOffsetSlotMismatchDetected() {
+        return offsetSlotMismatchDetected;
     }
 
     private boolean shouldIgnoreExistingOffsetPosition(Lsn offset) {

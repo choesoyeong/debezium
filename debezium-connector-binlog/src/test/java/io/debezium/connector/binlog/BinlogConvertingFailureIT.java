@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.kafka.connect.source.SourceConnector;
@@ -23,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import io.debezium.config.CommonConnectorConfig.EventConvertingFailureHandlingMode;
 import io.debezium.config.Configuration;
 import io.debezium.connector.binlog.BinlogConnectorConfig.SnapshotMode;
+import io.debezium.connector.binlog.junit.SkipWhenSchemaHistoryDisabled;
 import io.debezium.connector.binlog.util.BinlogTestConnection;
 import io.debezium.connector.binlog.util.TestHelper;
 import io.debezium.connector.binlog.util.UniqueDatabase;
@@ -66,6 +68,9 @@ public abstract class BinlogConvertingFailureIT<C extends SourceConnector> exten
 
     @Test
     @FixFor("DBZ-7143")
+    @SkipWhenSchemaHistoryDisabled(reason = "Provokes schema drift with sql_log_bin=OFF and asserts the conversion failures that the stale schema "
+            + "history produces; the binlog metadata mode detects the drift structurally at the next TABLE_MAP event and self-heals, so the "
+            + "asserted failures do not occur")
     public void shouldRecoverToSyncSchemaWhenFailedValueConvertByDdlWithSqlLogBinIsOff() throws Exception {
         // Use the DB configuration to define the connector's configuration to use the "replica"
         // which may be the same as the "primary" ...
@@ -122,14 +127,11 @@ public abstract class BinlogConvertingFailureIT<C extends SourceConnector> exten
 
         start(getConnectorClass(), config, (success, message, error) -> exception.set(error));
 
-        // origin initial event
-        SourceRecords records = consumeRecordsByTopic(INITIAL_EVENT_COUNT);
-
-        // recover initial event
-        records = consumeRecordsByTopic(INITIAL_EVENT_COUNT);
-
-        records = consumeRecordsByTopic(4);
-        final List<SourceRecord> recordsForTopic = records.recordsForTopic(DATABASE.topicForTable("dbz7143"));
+        final String dataTopic = DATABASE.topicForTable("dbz7143");
+        final AtomicInteger dataRecordCount = new AtomicInteger();
+        final SourceRecords records = consumeRecordsByTopicUntil((recordsConsumed, record) -> dataTopic.equals(record.topic())
+                && dataRecordCount.incrementAndGet() == 4);
+        final List<SourceRecord> recordsForTopic = records.recordsForTopic(dataTopic);
         assertThat(recordsForTopic.size()).isEqualTo(4);
         SourceRecord insertEvent = recordsForTopic.get(0);
         assertInsert(insertEvent, "id", 201);
@@ -187,6 +189,9 @@ public abstract class BinlogConvertingFailureIT<C extends SourceConnector> exten
 
     @Test
     @FixFor("DBZ-7143")
+    @SkipWhenSchemaHistoryDisabled(reason = "Provokes schema drift with sql_log_bin=OFF and asserts the conversion failures that the stale schema "
+            + "history produces; the binlog metadata mode detects the drift structurally at the next TABLE_MAP event and self-heals, so the "
+            + "asserted failures do not occur")
     public void shouldFailedConvertedValueIsNullWithSkipMode() throws Exception {
         config = DATABASE.defaultConfig()
                 .with(BinlogConnectorConfig.INCLUDE_SCHEMA_CHANGES, true)

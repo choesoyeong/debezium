@@ -10,7 +10,6 @@
 :icons: font
 :source-highlighter: highlight.js
 :connector-name: Vitess
-:supports-skipping-unchanged-events:
 
 toc::[]
 
@@ -29,7 +28,7 @@ Applications and services can then consume data change event records from the re
 [[vitess-overview]]
 == Overview
 
-Vitess's link:https://vitess.io/docs/concepts/vstream/[VStream] feature was introduced in version 4.0. It is a change event subscription service that provides equivalent information to the MySQL binary logs from the underlying MySQL shards of the Vitess cluster. An user can subscribe to multiple shards in a keyspace, making it a convenient tool to feed downstream CDC processes.
+Vitess's link:https://vitess.io/docs/concepts/vstream/[VStream] feature was introduced in version 4.0. It is a change event subscription service that provides equivalent information to the MySQL binary logs from the underlying MySQL shards of the Vitess cluster. A user can subscribe to multiple shards in a keyspace, making it a convenient tool to feed downstream CDC processes.
 
 To read and process database changes, the Vitess connector subscribes to link:https://vitess.io/docs/concepts/vtgate/[VTGate]'s VStream gRPC service. VTGate is a lightweight, stateless gRPC server, which is part of the Vitess cluster setup.
 
@@ -1694,6 +1693,20 @@ If set to `true`, you may also want to add `<keyspace>.heartbeat` to the table i
  +
 `RDONLY`  represents streaming from the read-only slave MySQL instance.
 
+|[[vitess-property-cells]]<<vitess-property-cells, `+vitess.cells+`>>
+|_n/a_
+|An optional comma-separated list of Vitess cells (or cell aliases) the VStream should be served from, for example, `cell1,cell2`. If not configured, VTGate defaults to its own local cell. +
+ +
+This property and `vitess.cell.preference` only take effect when `vitess.tablet.type` is `REPLICA` or `RDONLY`; for `MASTER`, the shard primary is used regardless of cell.
+
+|[[vitess-property-cell-preference]]<<vitess-property-cell-preference, `+vitess.cell.preference+`>>
+|`preferlocalwithalias`
+|Controls how VTGate's tablet picker treats the cells listed in `vitess.cells`: +
+ +
+`preferlocalwithalias` - prefers tablets in VTGate's local cell (and its cell alias) before the other listed cells. +
+ +
+`onlyspecified` - restricts tablet selection to exactly the listed cells, with no local-cell fallback. Use this value to pin the VStream to specific cells.
+
 |[[vitess-property-topic-prefix]]<<vitess-property-topic-prefix, `+topic.prefix+`>>
 |No default
 |Topic prefix that provides a namespace for the particular Vitess database server or cluster in which {prodname} is capturing changes.
@@ -1920,6 +1933,13 @@ If a value greater than 5000 milliseconds (5 seconds) is provided, the effective
 |[[vitess-property-poll-dispatch-interval-ms]]<<vitess-property-poll-dispatch-interval-ms, `+poll.dispatch.interval.ms+`>>
 |`0`
 |An integer value that specifies the number of milliseconds the connector should accumulate events in the queue before each queue consumption.
+
+|[[vitess-property-table-filter-excluded-cache-size]]<<vitess-property-table-filter-excluded-cache-size, `+table.filter.excluded.cache.size+`>>
+|`0`
+|The maximum number of excluded tables whose filter decision the connector caches.
+The connector asks the table filter about every table on the server, for example during a snapshot, and by default remembers all of the answers, which takes memory in proportion to the number of excluded tables.
+Set a positive value to bound the cache: beyond it, the least recently used decisions are evicted and evaluated again when needed.
+The default value `0` does not evict anything.
 
 |[[vitess-property-skipped-operations]]<<vitess-property-skipped-operations, `+skipped.operations+`>>
 |`t`

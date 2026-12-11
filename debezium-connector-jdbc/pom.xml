@@ -4,24 +4,25 @@
     <parent>
         <groupId>io.debezium</groupId>
         <artifactId>debezium-parent</artifactId>
-        <version>3.7.0-SNAPSHOT</version>
+        <version>3.8.0-SNAPSHOT</version>
         <relativePath>../debezium-parent/pom.xml</relativePath>
     </parent>
 
     <modelVersion>4.0.0</modelVersion>
     <artifactId>debezium-connector-jdbc</artifactId>
-    <version>3.7.0-SNAPSHOT</version>
+    <version>3.8.0-SNAPSHOT</version>
     <name>Debezium JDBC Sink Connector</name>
     <packaging>jar</packaging>
 
     <properties>
         <!-- Other artifact versions -->
-        <version.hibernate>7.2.6.Final</version.hibernate>
         <version.assertjdb>3.0.0</version.assertjdb>
         <!--
         By default only run the integration tests for MySQL, PostgreSQL, and SQL Server.
         Other tags include it-db2, it-oracle, it-singlestore, and it-starrocks for the DB2, Oracle, SingleStore,
-        and StarRocks integration tests.
+        and StarRocks integration tests. The Oracle tests use the Oracle Database Free lite image by default,
+        which can be overridden with the oracle.image system property. Images other than Oracle Database Free,
+        such as quay.io/rh_integration/dbz-oracle:19.3.0, use the ORCLCDB and ORCLPDB1 database names.
 
         Additionally, there are also end to end test tags that can be specified:
         e2e-mysql, e2e-postgresql, e2e-sqlserver, e2e-db2, e2e-oracle, e2e-singlestore, and e2e-starrocks
@@ -101,6 +102,14 @@
         <dependency>
             <groupId>org.hibernate.orm</groupId>
             <artifactId>hibernate-agroal</artifactId>
+        </dependency>
+        <!-- Hibernate ORM resolves its BytecodeProvider through ServiceLoader and needs Byte Buddy
+             at runtime. Declare it explicitly so consumers that import the Quarkus BOM, which
+             excludes Byte Buddy from hibernate-core, keep it on the runtime classpath. -->
+        <dependency>
+            <groupId>net.bytebuddy</groupId>
+            <artifactId>byte-buddy</artifactId>
+            <scope>runtime</scope>
         </dependency>
 
         <!-- Testing -->
@@ -245,6 +254,10 @@
         <dependency>
             <groupId>mil.nga</groupId>
             <artifactId>wkb</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.locationtech.jts</groupId>
+            <artifactId>jts-core</artifactId>
         </dependency>
         <dependency>
             <groupId>org.postgresql</groupId>

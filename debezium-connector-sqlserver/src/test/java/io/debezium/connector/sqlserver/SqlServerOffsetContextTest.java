@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.doc.FixFor;
+import io.debezium.pipeline.txmetadata.TestTransactionMetadataFactory;
 
 /**
  * Unit tests for how {@code __$command_id} is written to and read back from the connector's offsets.
@@ -72,6 +73,46 @@ public class SqlServerOffsetContextTest {
         assertThat(loaded.getChangePosition().getCommitLsn()).isEqualTo(Lsn.valueOf(COMMIT_LSN));
         assertThat(loaded.getChangePosition().getInTxLsn()).isEqualTo(Lsn.valueOf(CHANGE_LSN));
         assertThat(loaded.getEventSerialNo()).isEqualTo(2L);
+    }
+
+    @Test
+    @FixFor("dbz#1327")
+    void shouldRewindAMissingCommandIdWhenResumingInDirectMode() {
+        SqlServerOffsetContext loaded = new SqlServerOffsetContext.Loader(connectorConfig).load(baseOffset());
+
+        TxLogPosition resumed = loaded.getResumePosition(true);
+
+        assertThat(resumed.getCommandId()).isEqualTo(-1);
+        assertThat(resumed.getCommitLsn()).isEqualTo(Lsn.valueOf(COMMIT_LSN));
+        // The old seqval must not survive. 3.6 ordered this transaction by seqval; this build orders it by
+        // command id, so a not-yet-emitted row can have a smaller seqval than the one stored in the offset.
+        assertThat(resumed.getInTxLsn().isAvailable()).isFalse();
+        assertThat(loaded.getChangePosition().getCommandId()).isNull();
+        assertThat(loaded.getChangePosition().getInTxLsn()).isEqualTo(Lsn.valueOf(CHANGE_LSN));
+    }
+
+    @Test
+    @FixFor("dbz#1327")
+    void shouldKeepAMissingCommandIdWhenResumingInFunctionMode() {
+        SqlServerOffsetContext loaded = new SqlServerOffsetContext.Loader(connectorConfig).load(baseOffset());
+
+        TxLogPosition resumed = loaded.getResumePosition(false);
+
+        assertThat(resumed.getCommandId()).isNull();
+        assertThat(resumed.getCommitLsn()).isEqualTo(Lsn.valueOf(COMMIT_LSN));
+        assertThat(resumed.getInTxLsn()).isEqualTo(Lsn.valueOf(CHANGE_LSN));
+    }
+
+    @Test
+    @FixFor("dbz#1327")
+    void shouldResumeAStoredCommandIdAsIsInEitherMode() {
+        SqlServerOffsetContext loaded = new SqlServerOffsetContext.Loader(connectorConfig)
+                .load(offsetContextWithCommandId(7).getOffset());
+
+        assertThat(loaded.getResumePosition(true).getCommandId()).isEqualTo(7);
+        assertThat(loaded.getResumePosition(true).getInTxLsn()).isEqualTo(Lsn.valueOf(CHANGE_LSN));
+        assertThat(loaded.getResumePosition(false).getCommandId()).isEqualTo(7);
+        assertThat(loaded.getResumePosition(false).getInTxLsn()).isEqualTo(Lsn.valueOf(CHANGE_LSN));
     }
 
     @Test
@@ -136,6 +177,27 @@ public class SqlServerOffsetContextTest {
         offset.setChangePosition(TxLogPosition.valueOf(Lsn.valueOf(COMMIT_LSN), Lsn.valueOf(CHANGE_LSN), 2, 2), 1);
 
         assertThat(offset.getEventSerialNo()).isEqualTo(2L);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3242")
+    void shouldUseTransactionContextFromTransactionMetadataFactory() {
+        final SqlServerConnectorConfig config = new SqlServerConnectorConfig(
+                TestTransactionMetadataFactory.configure(Configuration.create()
+                        .with(CommonConnectorConfig.TOPIC_PREFIX, "serverX"))
+                        .build());
+        final SqlServerOffsetContext.Loader loader = new SqlServerOffsetContext.Loader(config);
+
+        final SqlServerOffsetContext offsetContext = new SqlServerOffsetContext(
+                config,
+                TxLogPosition.valueOf(Lsn.valueOf(COMMIT_LSN), Lsn.valueOf(CHANGE_LSN), 0, 7),
+                null,
+                false);
+
+        TestTransactionMetadataFactory.assertContextRoundTrip(
+                offsetContext.getTransactionContext(),
+                tx -> offsetContext.getOffset(),
+                offset -> loader.load(offset).getTransactionContext());
     }
 
     private SqlServerOffsetContext offsetContextWithCommandId(int commandId) {

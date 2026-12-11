@@ -30,7 +30,8 @@ import io.debezium.connector.oracle.jdbc.OracleConnectionFactory;
 import io.debezium.connector.oracle.logminer.AbstractLogMinerStreamingChangeEventSource;
 import io.debezium.connector.oracle.logminer.LogMinerChangeRecordEmitter;
 import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSourceMetrics;
-import io.debezium.connector.oracle.logminer.TransactionCommitConsumer;
+import io.debezium.connector.oracle.logminer.StatementGroupCommitConsumer;
+import io.debezium.connector.oracle.logminer.StatementGroupCommitConsumer.SequenceSource;
 import io.debezium.connector.oracle.logminer.events.DmlEvent;
 import io.debezium.connector.oracle.logminer.events.EventType;
 import io.debezium.connector.oracle.logminer.events.LogMinerEvent;
@@ -61,13 +62,15 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
 
     private final String miningQuery;
     private final boolean includeSql;
-    private final TransactionCommitConsumer accumulator;
+    private final StatementGroupCommitConsumer accumulator;
     private final List<LogMinerEventRow> ddlQueue = new ArrayList<>();
     private final ResumePositionProvider resumePositionProvider;
 
     private boolean skipCurrentTransaction = false;
     private ZoneOffset databaseOffset;
     private Scn lastCommitScn = Scn.NULL;
+
+    private Scn eventCommitScn = Scn.NULL;
 
     public UnbufferedLogMinerStreamingChangeEventSource(OracleConnectorConfig connectorConfig,
                                                         OracleConnectionFactory connectionFactory,
@@ -80,7 +83,12 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
         super(connectorConfig, connectionFactory, dispatcher, errorHandler, clock, schema, jdbcConfig, metrics);
         this.miningQuery = new UnbufferedLogMinerQueryBuilder(connectorConfig).getQuery();
         this.includeSql = connectorConfig.isLogMiningIncludeRedoSql();
-        this.accumulator = new TransactionCommitConsumer(this::dispatchEvent, connectorConfig, schema);
+        this.accumulator = new StatementGroupCommitConsumer(
+                this::dispatchEvent,
+                SequenceSource.LOGMINER_SEQUENCE,
+                connectorConfig,
+                schema,
+                (table, column, event) -> reselectLobValue(table, column, event, eventCommitScn));
         this.resumePositionProvider = new ResumePositionProvider(connectorConfig, getJdbcConfiguration());
     }
 
@@ -90,7 +98,7 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
         Scn upperBoundsScn = Scn.NULL;
 
         Scn minLogScn = getOffsetContext().getScn();
-        Scn minCommitScn = getOffsetContext().getCommitScn().getMinCommittedScn();
+        Scn minCommitScn = getOffsetContext().getCommitScn().getMinCheckpointScn();
 
         if (minCommitScn.isNull()) {
             minCommitScn = minLogScn;
@@ -105,6 +113,9 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
         boolean needsConnectionRestart = false;
 
         while (getContext().isRunning()) {
+
+            // Execute pending synchronous signals now that no batch is being processed
+            getEventDispatcher().processSynchronousSignals();
 
             // Check if we should break when using archive log only mode
             if (getConfig().isArchiveLogOnlyMode()) {
@@ -171,6 +182,12 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
                 miningStartAttempts = 1;
                 minCommitScn = process(minCommitScn, upperBoundsScn);
 
+                if (isMiningPassIncomplete()) {
+                    // A mined log changed while it was read, so its replacement is collected for a new session
+                    endMiningSession();
+                    needsNewSession = true;
+                }
+
                 getMetrics().setLastBatchProcessingDuration(Duration.between(batchStartTime, Instant.now()));
             }
             else {
@@ -211,9 +228,30 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
     }
 
     @Override
+    protected void discardMiningPass() {
+        // The rows after the last dispatched event are read again. With LOB support, the accumulator may hold the
+        // start of a statement whose remaining rows the pass did not reach; dispatching it when the rows arrive
+        // again would emit the statement twice, the first time incomplete.
+        accumulator.discard();
+        skipCurrentTransaction = false;
+    }
+
+    @Override
+    protected boolean isDispatchAllowedForDataChangeEvent(LogMinerEventRow event) {
+        return !event.isRollbackFlag();
+    }
+
+    @Override
+    protected void handleRowEvent(LogMinerEventRow event) throws SQLException, InterruptedException {
+        resolveRowEvent(event, resolved -> enqueueEvent(event, resolved));
+    }
+
+    @Override
     protected void enqueueEvent(LogMinerEventRow event, LogMinerEvent dispatchedEvent) throws InterruptedException {
         getMetrics().calculateLagFromSource(event.getChangeTime());
-        accumulator.accept(dispatchedEvent, false, event.getTransactionId(), event.getTransactionSequence());
+        // Every event of the transaction carries its commit SCN, kept for LOB values that must be reselected
+        eventCommitScn = event.getCommitScn();
+        accumulator.accept(dispatchedEvent, event.getTransactionId());
     }
 
     @Override
@@ -280,11 +318,6 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
             statement.setString(1, minCommitScn.toString());
             statement.setString(2, upperBoundsScn.toString());
 
-            if (getConfig().isLogMiningUseCteQuery()) {
-                statement.setString(3, minCommitScn.toString());
-                statement.setString(4, upperBoundsScn.toString());
-            }
-
             lastCommitScn = minCommitScn;
 
             getMetrics().setLastMiningFetchRange(minCommitScn, upperBoundsScn);
@@ -296,6 +329,8 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
             }
 
             clearSchemaChangeQueue();
+
+            dispatchHeartbeatEvent();
 
             return lastCommitScn;
         }
@@ -406,7 +441,7 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
         final Instant commitStartTime = Instant.now();
 
         // These are COMMIT specific attributes that must be recorded
-        getOffsetContext().getCommitScn().recordCommit(event);
+        getOffsetContext().getCommitScn().recordCheckpoint(event);
         getOffsetContext().setEventScn(event.getScn());
         getOffsetContext().setEventCommitScn(event.getScn());
 
@@ -448,6 +483,13 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
             return;
         }
 
+        if (getOffsetContext().getCommitScn().hasEventScnBeenHandled(event)) {
+            final Scn commitScn = getOffsetContext().getCommitScn().getCommitScnForRedoThread(event.getThread());
+            LOGGER.trace("DDL skipped with SCN {} <= Commit SCN {} for thread {}: {}",
+                    event.getScn(), commitScn, event.getThread(), Loggings.maybeRedactSensitiveData(event));
+            return;
+        }
+
         if (!Strings.isNullOrBlank(event.getTableName())) {
             Loggings.logDebugAndTraceRecord(LOGGER, event, "Processing DDL event with SCN {}: {}",
                     event.getScn(), event.getRedoSql());
@@ -476,7 +518,7 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
                 final LogMinerDmlEntry parsedEvent = parseTruncateEvent(event);
 
                 // Truncate events are wrapped in START/COMMIT markers
-                getOffsetContext().getCommitScn().recordCommit(event);
+                getOffsetContext().getCommitScn().recordCheckpoint(event);
                 // getOffsetContext().setScn(event.getScn());
                 getOffsetContext().setEventScn(event.getScn());
                 getOffsetContext().setRedoThread(event.getThread());
@@ -524,13 +566,11 @@ public class UnbufferedLogMinerStreamingChangeEventSource extends AbstractLogMin
      * Handles the dispatch of events added to the {@link #accumulator}.
      *
      * @param event the event to be dispatched, never {@code null}
-     * @param eventIndex the event's index in the transaction
      * @param eventTrxId the event's transaction identifier
      * @param eventTrxSeq the event's transaction sequence
-     * @param eventsProcessed the number of events dispatched thus far
      * @throws InterruptedException if the thread is interrupted
      */
-    protected void dispatchEvent(LogMinerEvent event, long eventIndex, String eventTrxId, long eventTrxSeq, long eventsProcessed) throws InterruptedException {
+    protected void dispatchEvent(LogMinerEvent event, String eventTrxId, long eventTrxSeq) throws InterruptedException {
         // NOTE:
         // When using the unbuffered mode, we rely on the LogMinerEvent's TransactionSequence value, which is
         // guaranteed to have the right value rather than using the synthetic eventIndex Debezium generates.

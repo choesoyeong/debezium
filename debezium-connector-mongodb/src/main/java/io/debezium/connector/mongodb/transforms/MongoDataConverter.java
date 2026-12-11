@@ -27,7 +27,9 @@ import org.bson.BsonType;
 import org.bson.BsonValue;
 
 import io.debezium.DebeziumException;
+import io.debezium.connector.mongodb.MongoDbSchema;
 import io.debezium.connector.mongodb.transforms.ExtractNewDocumentState.ArrayEncoding;
+import io.debezium.connector.mongodb.transforms.ExtractNewDocumentState.BsonTimestampHandlingMode;
 import io.debezium.schema.FieldNameSelector;
 import io.debezium.schema.FieldNameSelector.FieldNamer;
 import io.debezium.schema.SchemaNameAdjuster;
@@ -40,7 +42,8 @@ import io.debezium.schema.SchemaNameAdjuster;
  * @author Anisha Mohanty
  */
 public class MongoDataConverter {
-    public static final String SCHEMA_NAME_REGEX = "io.debezium.mongodb.regex";
+    public static final String SCHEMA_NAME_REGEX = MongoDbSchema.SCHEMA_NAME_REGEX;
+
     private final ArrayEncoding arrayEncoding;
     private final FieldNamer<String> fieldNamer;
 
@@ -49,10 +52,18 @@ public class MongoDataConverter {
      */
     private final boolean sanitizeValue;
 
-    public MongoDataConverter(ArrayEncoding arrayEncoding, FieldNamer<String> fieldNamer, boolean sanitizeValue) {
+    private final BsonTimestampHandlingMode bsonTimestampHandlingMode;
+
+    public MongoDataConverter(ArrayEncoding arrayEncoding, FieldNamer<String> fieldNamer, boolean sanitizeValue,
+                              BsonTimestampHandlingMode bsonTimestampHandlingMode) {
         this.arrayEncoding = arrayEncoding;
         this.fieldNamer = fieldNamer;
         this.sanitizeValue = sanitizeValue;
+        this.bsonTimestampHandlingMode = bsonTimestampHandlingMode;
+    }
+
+    public MongoDataConverter(ArrayEncoding arrayEncoding, FieldNamer<String> fieldNamer, boolean sanitizeValue) {
+        this(arrayEncoding, fieldNamer, sanitizeValue, BsonTimestampHandlingMode.CONNECT);
     }
 
     public MongoDataConverter(ArrayEncoding arrayEncoding) {
@@ -316,8 +327,11 @@ public class MongoDataConverter {
                 break;
 
             case DATE_TIME:
-            case TIMESTAMP:
                 builder.field(key, Timestamp.builder().optional().build());
+                break;
+
+            case TIMESTAMP:
+                builder.field(key, timestampSchema());
                 break;
 
             case BOOLEAN:
@@ -336,10 +350,7 @@ public class MongoDataConverter {
                 break;
 
             case REGULAR_EXPRESSION:
-                SchemaBuilder regexwop = SchemaBuilder.struct().name(SCHEMA_NAME_REGEX).optional();
-                regexwop.field("regex", Schema.OPTIONAL_STRING_SCHEMA);
-                regexwop.field("options", Schema.OPTIONAL_STRING_SCHEMA);
-                builder.field(key, regexwop.build());
+                builder.field(key, MongoDbSchema.REGULAR_EXPRESSION_SCHEMA);
                 break;
 
             case DOCUMENT:
@@ -613,6 +624,12 @@ public class MongoDataConverter {
         map.values().iterator().next();
     }
 
+    private Schema timestampSchema() {
+        return bsonTimestampHandlingMode == BsonTimestampHandlingMode.STRUCT
+                ? MongoDbSchema.BSON_TIMESTAMP_SCHEMA
+                : Timestamp.builder().optional().build();
+    }
+
     /**
      * Returns the schema for a given BsonType
      */
@@ -641,11 +658,16 @@ public class MongoDataConverter {
                 return Schema.OPTIONAL_INT64_SCHEMA;
 
             case TIMESTAMP:
+                return timestampSchema();
+
             case DATE_TIME:
                 return Timestamp.builder().optional().build();
 
             case BOOLEAN:
                 return Schema.OPTIONAL_BOOLEAN_SCHEMA;
+
+            case REGULAR_EXPRESSION:
+                return MongoDbSchema.REGULAR_EXPRESSION_SCHEMA;
 
             case ARRAY:
                 switch (arrayEncoding) {
@@ -694,10 +716,7 @@ public class MongoDataConverter {
                 break;
 
             case REGULAR_EXPRESSION:
-                Struct regexStruct = new Struct(schema.field(key).schema());
-                regexStruct.put("regex", value.asRegularExpression().getPattern());
-                regexStruct.put("options", value.asRegularExpression().getOptions());
-                colValue = regexStruct;
+                colValue = buildRegularExpression(value, schema.field(key).schema());
                 break;
 
             case ARRAY:
@@ -777,6 +796,13 @@ public class MongoDataConverter {
         return "_" + i;
     }
 
+    private Struct buildRegularExpression(BsonValue value, Schema schema) {
+        final var regexStruct = new Struct(schema);
+        regexStruct.put("regex", value.asRegularExpression().getPattern());
+        regexStruct.put("options", value.asRegularExpression().getOptions());
+        return regexStruct;
+    }
+
     /**
      * Converts a BsonValue to an Object based on its type.
      *
@@ -787,6 +813,10 @@ public class MongoDataConverter {
         BsonType type = value.getBsonType();
         Object colValue = null;
         switch (type) {
+            case REGULAR_EXPRESSION:
+                colValue = buildRegularExpression(value, MongoDbSchema.REGULAR_EXPRESSION_SCHEMA);
+                break;
+
             case STRING:
                 colValue = value.asString().getValue();
                 break;
@@ -824,7 +854,16 @@ public class MongoDataConverter {
                 break;
 
             case TIMESTAMP:
-                colValue = new Date(1000L * value.asTimestamp().getTime());
+                if (bsonTimestampHandlingMode == BsonTimestampHandlingMode.STRUCT) {
+                    // Both BSON components are unsigned 32-bit values, widened to signed 64-bit so the
+                    // full unsigned range stays exact (Connect has no unsigned types).
+                    Struct timestampStruct = new Struct(MongoDbSchema.BSON_TIMESTAMP_SCHEMA);
+                    timestampStruct.put("time", Integer.toUnsignedLong(value.asTimestamp().getTime()));
+                    timestampStruct.put("increment", Integer.toUnsignedLong(value.asTimestamp().getInc()));
+                    colValue = timestampStruct;
+                    break;
+                }
+                colValue = new Date(1000L * Integer.toUnsignedLong(value.asTimestamp().getTime()));
                 break;
 
             case JAVASCRIPT:
@@ -895,6 +934,10 @@ public class MongoDataConverter {
                         buildStruct(entry, schema, struct);
                     }
                     values.add(struct);
+                    break;
+
+                case REGULAR_EXPRESSION:
+                    values.add(buildRegularExpression(value, schema));
                     break;
 
                 default:

@@ -7,6 +7,8 @@ package io.debezium.connector.mysql.antlr;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.concurrent.FutureTask;
+
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -650,5 +652,171 @@ public class DdlNormalizerTest {
                 .isEqualTo("CREATE TRIGGER trg AFTER INSERT ON `auto` FOR EACH ROW SET @a = 1");
         String hint = "SELECT id FROM t1 USE INDEX (idx1) WHERE id = DATABASE()";
         assertThat(DdlNormalizer.normalize(hint)).isEqualTo(hint);
+    }
+
+    @DisplayName("Given CREATE INDEX with keyword key part When normalize Then backtick the key part column")
+    @Test
+    @FixFor("debezium/dbz#2812")
+    public void testCreateIndexKeywordKeyPart() {
+        assertThat(DdlNormalizer.normalize("CREATE INDEX idx_url ON v2x_trcl_file(url)"))
+                .isEqualTo("CREATE INDEX idx_url ON v2x_trcl_file(`url`)");
+        assertThat(DdlNormalizer.normalize("CREATE INDEX idx_url ON v2x_trcl_file (url)"))
+                .isEqualTo("CREATE INDEX idx_url ON v2x_trcl_file (`url`)");
+    }
+
+    @DisplayName("Given ADD INDEX with keyword and non-keyword key parts When normalize Then backtick only the keyword")
+    @Test
+    @FixFor("debezium/dbz#2812")
+    public void testAddIndexKeywordKeyPart() {
+        String input = "ALTER TABLE t ADD INDEX idx_t_url_language_id (url, language_id)";
+        String expected = "ALTER TABLE t ADD INDEX idx_t_url_language_id (`url`, language_id)";
+        assertThat(DdlNormalizer.normalize(input)).isEqualTo(expected);
+    }
+
+    @DisplayName("Given leading client comment before CREATE INDEX When normalize Then comment is preserved and key part backticked")
+    @Test
+    @FixFor("debezium/dbz#2812")
+    public void testCreateIndexKeyPartWithLeadingComment() {
+        String input = "/*app=ndb*/ create index idx_url on v2x_trcl_file(url)";
+        String expected = "/*app=ndb*/ create index idx_url on v2x_trcl_file(`url`)";
+        assertThat(DdlNormalizer.normalize(input)).isEqualTo(expected);
+    }
+
+    @DisplayName("Given keyword key parts in PRIMARY and FOREIGN KEY lists When normalize Then backtick each key part")
+    @Test
+    @FixFor("debezium/dbz#2812")
+    public void testKeywordKeyPartsInConstraints() {
+        assertThat(DdlNormalizer.normalize("CREATE TABLE t (id INT, PRIMARY KEY (url))"))
+                .isEqualTo("CREATE TABLE t (id INT, PRIMARY KEY (`url`))");
+        assertThat(DdlNormalizer.normalize("ALTER TABLE t ADD FOREIGN KEY (url) REFERENCES p (auto)"))
+                .isEqualTo("ALTER TABLE t ADD FOREIGN KEY (`url`) REFERENCES p (`auto`)");
+    }
+
+    @DisplayName("Given keyword key part with prefix length and direction When normalize Then backtick column only")
+    @Test
+    @FixFor("debezium/dbz#2812")
+    public void testKeywordKeyPartWithLengthAndDirection() {
+        assertThat(DdlNormalizer.normalize("CREATE INDEX i ON t (url(10))"))
+                .isEqualTo("CREATE INDEX i ON t (`url`(10))");
+        assertThat(DdlNormalizer.normalize("CREATE INDEX i ON t (url DESC)"))
+                .isEqualTo("CREATE INDEX i ON t (`url` DESC)");
+        assertThat(DdlNormalizer.normalize("CREATE INDEX i ON t (url(10) ASC, auto)"))
+                .isEqualTo("CREATE INDEX i ON t (`url`(10) ASC, `auto`)");
+    }
+
+    @DisplayName("Given column definition with keyword name When normalize Then key part rule leaves it to column definition rule")
+    @Test
+    @FixFor("debezium/dbz#2812")
+    public void testKeyPartRuleDoesNotTouchColumnDefinitions() {
+        String input = "CREATE TABLE t (url VARCHAR(700), PRIMARY KEY (url))";
+        String expected = "CREATE TABLE t (`url` VARCHAR(700), PRIMARY KEY (`url`))";
+        assertThat(DdlNormalizer.normalize(input)).isEqualTo(expected);
+    }
+
+    @DisplayName("Given CHECK constraint with a long JSON schema literal When normalize on a 1 MB stack Then no StackOverflowError")
+    @Test
+    @FixFor("debezium/dbz#3183")
+    public void testLongJsonSchemaInCheckConstraint() throws Exception {
+        String input = """
+                CREATE TABLE `book` (
+                  `id` int NOT NULL AUTO_INCREMENT,
+                  `title` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs NOT NULL,
+                  `shelf_code` varchar(20) NOT NULL,
+                  `added_on` date NOT NULL,
+                  `metadata` json DEFAULT NULL,
+                  PRIMARY KEY (`id`),
+                  UNIQUE KEY `uq_book_shelf` (`shelf_code`,`title`),
+                  CONSTRAINT `book_chk_1` CHECK (json_schema_valid(_utf8mb3'{\\
+                  "$schema": "http://json-schema.org/draft-07/schema#",\\
+                  "title": "Book Metadata",\\
+                  "description": "Bibliographic details for a catalogue entry. Identifiers use the ISBN-13 form (e.g., `978-0-00-000000-0`), and each edition lists its format, page count, and the languages it was published in.",\\
+                  "type": "object",\\
+                  "properties": {\\
+                    "isbn": {\\
+                      "type": "string",\\
+                      "description": "ISBN-13 with hyphens between the prefix, group, publisher, title and check digit.",\\
+                      "pattern": "^97[89]-[0-9]{1,5}-[0-9]{1,7}-[0-9]{1,7}-[0-9X]$"\\
+                    },\\
+                    "subtitle": {\\
+                      "type": ["string","null"],\\
+                      "description": "Optional subtitle shown after a colon on the title page. Leave null when the book has none.",\\
+                      "maxLength": 300\\
+                    },\\
+                    "authors": {\\
+                      "type": "array",\\
+                      "minItems": 1,\\
+                      "items": {\\
+                        "type": "object",\\
+                        "properties": {\\
+                          "name": { "type": "string", "minLength": 1 },\\
+                          "role": { "enum": ["author", "editor", "translator", "illustrator"] }\\
+                        },\\
+                        "required": ["name", "role"],\\
+                        "additionalProperties": false\\
+                      }\\
+                    },\\
+                    "editions": {\\
+                      "type": "array",\\
+                      "description": "Known editions. For `hardcover` and `paperback` the page count is required. For `ebook` it is optional because it depends on the reader.",\\
+                      "items": {\\
+                        "type": "object",\\
+                        "properties": {\\
+                          "format": { "enum": ["hardcover", "paperback", "ebook", "audio"] },\\
+                          "pages": { "type": "integer", "minimum": 1 },\\
+                          "languages": {\\
+                            "type": "array",\\
+                            "items": { "type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?$" }\\
+                          }\\
+                        },\\
+                        "required": ["format"]\\
+                      }\\
+                    }\\
+                  },\\
+                  "required": ["isbn", "authors"],\\
+                  "additionalProperties": false,\\
+                  "examples": [\\
+                    {\\
+                      "isbn": "978-0-00-000000-2",\\
+                      "subtitle": null,\\
+                      "authors": [ { "name": "A. Writer", "role": "author" } ],\\
+                      "editions": [ { "format": "paperback", "pages": 320, "languages": ["en", "fr-CA"] } ]\\
+                    }\\
+                  ]\\
+                }',`metadata`))
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_as_cs""";
+
+        assertThat(normalizeOnSmallStack(input, false)).isEqualTo(input);
+    }
+
+    @DisplayName("Given very long literals made of escapes and doubled quotes When normalize on a 1 MB stack Then no StackOverflowError")
+    @Test
+    @FixFor("debezium/dbz#3183")
+    public void testVeryLongLiterals() throws Exception {
+        String columns = "a varchar(10) DEFAULT '" + "''".repeat(50_000) + "', "
+                + "b varchar(10) DEFAULT 'x" + "\\'".repeat(50_000) + "', "
+                + "c varchar(10) COMMENT '" + "y".repeat(100_000) + "', ";
+        String input = "CREATE TABLE t (" + columns + "d varchar(10) DEFAULT \"z\")";
+        String expected = "CREATE TABLE t (" + columns + "d varchar(10) DEFAULT 'z')";
+
+        assertThat(normalizeOnSmallStack(input, false)).isEqualTo(expected);
+    }
+
+    @DisplayName("Given very long literals with NO_BACKSLASH_ESCAPES When normalize on a 1 MB stack Then no StackOverflowError")
+    @Test
+    @FixFor("debezium/dbz#3183")
+    public void testVeryLongLiteralsWithNoBackslashEscapes() throws Exception {
+        String columns = "a varchar(10) DEFAULT '" + "''".repeat(50_000) + "', "
+                + "b varchar(10) COMMENT '" + "y".repeat(100_000) + "', ";
+        String input = "CREATE TABLE t (" + columns + "c varchar(10) DEFAULT \"z\")";
+        String expected = "CREATE TABLE t (" + columns + "c varchar(10) DEFAULT 'z')";
+
+        assertThat(normalizeOnSmallStack(input, true)).isEqualTo(expected);
+    }
+
+    // The binlog reader thread gets the default 1 MB stack, the thread running the tests usually has more
+    private static String normalizeOnSmallStack(String ddl, boolean noBackslashEscapes) throws Exception {
+        FutureTask<String> task = new FutureTask<>(() -> DdlNormalizer.normalize(ddl, false, noBackslashEscapes));
+        new Thread(null, task, "small-stack", 1024 * 1024).start();
+        return task.get();
     }
 }

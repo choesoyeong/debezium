@@ -1727,6 +1727,32 @@ Incremental logical logs are obtained directly from this queue.
 |`60`
 |The maximum time in seconds that the YStream server waits for the YStream client to respond.
 
+|[[yashandb-property-ystream-retry-max-attempts]]<<yashandb-property-ystream-retry-max-attempts, `+ystream.retry.max.attempts+`>>
+|`30`
+|The maximum number of failed YStream read attempts allowed within the retry window. Failures are counted cumulatively, including failures separated by successful reads.
+Set to `0` to disable retries.
+
+|[[yashandb-property-ystream-retry-backoff-ms]]<<yashandb-property-ystream-retry-backoff-ms, `+ystream.retry.backoff.ms+`>>
+|`2000`
+|The delay in milliseconds between failed YStream read attempts. The value must be positive.
+
+|[[yashandb-property-ystream-retry-window-ms]]<<yashandb-property-ystream-retry-window-ms, `+ystream.retry.window.ms+`>>
+|`180000`
+|The sliding time window in milliseconds used to count failed YStream read attempts. Failures older than this window are discarded. The value must be positive.
+
+|[[yashandb-property-ystream-fault-tolerance]]<<yashandb-property-ystream-fault-tolerance, `+ystream.fault.tolerance+`>>
+|`false`
+|Whether to enable fault-tolerant processing in the YStream client so that it can recover from transient errors during streaming.
+
+|[[yashandb-property-ystream-additional-properties]]<<yashandb-property-ystream-additional-properties, `+ystream.additional.properties.*+`>>
+|No default
+|Passes additional options to the YStream client builder. Replace `*` with the name of a supported YStream builder method that takes one argument.
+For example, `ystream.additional.properties.enable.sequence.next.val=true` calls `setEnableSequenceNextVal(true)`.
+Option names are matched without regard to case, dots, underscores, or hyphens. Values are converted to the builder method's parameter type.
+The connector validates option names and values when it starts.
+Credential and secret options are not accepted; use the dedicated connector settings for connection credentials.
+If an option is also configured by a dedicated connector setting, the dedicated setting takes precedence.
+
 |[[yashandb-property-schema-include-list]]<<yashandb-property-schema-include-list, `+schema.include.list+`>>
 |No default
 |An optional comma-separated list of regular expressions that match the names of schemas for which you want to capture changes.
@@ -1776,6 +1802,13 @@ If `max.queue.size` is also set, writes to the queue are blocked when the queue 
 |[[yashandb-property-poll-interval-ms]]<<yashandb-property-poll-interval-ms, `+poll.interval.ms+`>>
 |`500` (0.5 seconds)
 |A positive integer value that specifies the number of milliseconds the connector should wait for new change events to appear during each iteration.
+
+|[[yashandb-property-table-filter-excluded-cache-size]]<<yashandb-property-table-filter-excluded-cache-size, `+table.filter.excluded.cache.size+`>>
+|`0`
+|The maximum number of excluded tables whose filter decision the connector caches.
+The connector asks the table filter about every table on the server, for example during a snapshot, and by default remembers all of the answers, which takes memory in proportion to the number of excluded tables.
+Set a positive value to bound the cache: beyond it, the least recently used decisions are evicted and evaluated again when needed.
+The default value `0` does not evict anything.
 
 |[[yashandb-property-skipped-operations]]<<yashandb-property-skipped-operations, `+skipped.operations+`>>
 |`t`
@@ -1984,7 +2017,9 @@ include::{partialsdir}/modules/all-connectors/frag-common-mbean-name.adoc[levelo
 
 ==== Common streaming metrics
 
+:unchanged-events-metric-note: {connector-name} does not support skipping unchanged events, so this metric is always `0` when the property is `true`.
 include::{partialsdir}/modules/all-connectors/ref-connector-monitoring-streaming-metrics.adoc[leveloffset=+1]
+:unchanged-events-metric-note!:
 
 ==== YStream streaming metrics
 

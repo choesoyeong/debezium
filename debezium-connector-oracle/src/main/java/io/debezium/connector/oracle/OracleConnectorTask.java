@@ -29,8 +29,10 @@ import io.debezium.connector.common.CdcSourceTaskContext;
 import io.debezium.connector.common.DebeziumHeaderProducer;
 import io.debezium.connector.oracle.OracleConnectorConfig.ConnectorAdapter;
 import io.debezium.connector.oracle.StreamingAdapter.TableNameCaseSensitivity;
+import io.debezium.connector.oracle.jdbc.CaptureMode;
 import io.debezium.connector.oracle.jdbc.OracleConnectionFactory;
 import io.debezium.connector.oracle.jdbc.OracleConnectionFactoryProvider;
+import io.debezium.connector.oracle.jdbc.OracleDatabaseSettings;
 import io.debezium.document.DocumentReader;
 import io.debezium.heartbeat.HeartbeatFactory;
 import io.debezium.jdbc.JdbcConfiguration;
@@ -103,24 +105,32 @@ public class OracleConnectorTask extends BaseSourceTask<OraclePartition, OracleO
 
         LOGGER.info("Database Version: {}", jdbcConnection.getOracleVersion().getBanner());
 
-        final boolean extendedStringsSupported = jdbcConnection.hasExtendedStringSupport();
+        // Read once from the captured database, so every component shares the same values
+        final OracleDatabaseSettings databaseSettings = jdbcConnection.readDatabaseSettings(connectorConfig);
 
         // Service providers
         registerServiceProviders(connectorConfig.getServiceRegistry());
 
-        OracleValueConverters valueConverters = connectorConfig.getAdapter().getValueConverter(connectorConfig, jdbcConnection);
+        OracleValueConverters valueConverters = connectorConfig.getAdapter().getValueConverter(connectorConfig, jdbcConnection, databaseSettings);
         OracleDefaultValueConverter defaultValueConverter = new OracleDefaultValueConverter(valueConverters, jdbcConnection);
         TableNameCaseSensitivity tableNameCaseSensitivity = connectorConfig.getAdapter().getTableNameCaseSensitivity(jdbcConnection);
         CustomConverterRegistry customConverterRegistry = connectorConfig.getServiceRegistry().tryGetService(CustomConverterRegistry.class);
 
         this.schema = new OracleDatabaseSchema(connectorConfig, valueConverters, defaultValueConverter, schemaNameAdjuster,
-                topicNamingStrategy, tableNameCaseSensitivity, extendedStringsSupported, customConverterRegistry, taskContext);
+                topicNamingStrategy, tableNameCaseSensitivity, customConverterRegistry, taskContext);
 
         Offsets<OraclePartition, OracleOffsetContext> previousOffsets = getSinglePartitionPreviousOffsets(partitionProvider, offsetContextLoader);
 
+        // make use of the Secondary DB when capture mode is PHYSICAL_STANDBY
+        if (connectorConfig.getCaptureMode() == CaptureMode.PHYSICAL_STANDBY) {
+            beanRegistryJdbcConnection = connectionFactory.streamingConnectionFactory().newConnection();
+        }
+        else {
+            beanRegistryJdbcConnection = connectionFactory.newConnection();
+        }
+
         // The bean registry JDBC connection should always be pinned to the PDB
         // when the connector is configured to use a pluggable database
-        beanRegistryJdbcConnection = connectionFactory.newConnection();
         if (!Strings.isNullOrEmpty(connectorConfig.getPdbName())) {
             beanRegistryJdbcConnection.setSessionToPdb(connectorConfig.getPdbName());
         }
@@ -149,6 +159,8 @@ public class OracleConnectorTask extends BaseSourceTask<OraclePartition, OracleO
         }
 
         validateSchemaHistory(connectorConfig, jdbcConnection::validateLogPosition, previousOffsets, schema, snapshotterService.getSnapshotter());
+
+        validateSignalDataCollection(connectorConfig, jdbcConnection);
 
         Clock clock = Clock.system();
 
@@ -209,7 +221,7 @@ public class OracleConnectorTask extends BaseSourceTask<OraclePartition, OracleO
                 connectorConfig,
                 new OracleChangeEventSourceFactory(connectorConfig, connectionFactory, errorHandler, dispatcher, clock, schema, jdbcConfig, taskContext,
                         streamingMetrics, snapshotterService),
-                new OracleChangeEventSourceMetricsFactory(streamingMetrics),
+                new OracleChangeEventSourceMetricsFactory(streamingMetrics, connectorConfig),
                 dispatcher,
                 schema, signalProcessor,
                 notificationService, snapshotterService);

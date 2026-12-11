@@ -75,6 +75,7 @@ import com.github.shyiko.mysql.binlog.network.ServerException;
 
 import io.debezium.DebeziumException;
 import io.debezium.annotation.SingleThreadAccess;
+import io.debezium.annotation.VisibleForTesting;
 import io.debezium.config.CommonConnectorConfig.EventProcessingFailureHandlingMode;
 import io.debezium.config.Configuration;
 import io.debezium.connector.binlog.BinlogConnectorConfig.SecureConnectionMode;
@@ -102,6 +103,7 @@ import io.debezium.snapshot.SnapshotterService;
 import io.debezium.time.Conversions;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
+import io.debezium.util.Strings;
 import io.debezium.util.Threads;
 
 /**
@@ -232,7 +234,7 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
         }
 
         eventHandlers.put(EventType.VIEW_CHANGE, (event) -> viewChange(effectiveOffsetContext, event));
-        eventHandlers.put(EventType.XA_PREPARE, (event) -> prepareTransaction(effectiveOffsetContext, event));
+        eventHandlers.put(EventType.XA_PREPARE, (event) -> handleTransactionCompletion(partition, effectiveOffsetContext, event));
         eventHandlers.put(EventType.XID, (event) -> handleTransactionCompletion(partition, effectiveOffsetContext, event));
 
         // Conditionally register ROWS_QUERY handler to parse SQL statements.
@@ -293,8 +295,14 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
                 client.setBinlogFilename(effectiveOffsetContext.getSource().binlogFilename());
                 client.setBinlogPosition(effectiveOffsetContext.getSource().binlogPosition());
                 if (purgedServerGtidSet == null || purgedServerGtidSet.isEmpty()) {
-                    LOGGER.info("No GTID stored in the offset, registering binlog reader with empty GTID set.");
-                    client.setGtidSet("");
+                    if (Strings.isNullOrEmpty(effectiveOffsetContext.getSource().binlogFilename())) {
+                        LOGGER.info("No GTID stored in the offset, registering binlog reader with empty GTID set.");
+                        client.setGtidSet("");
+                    }
+                    else {
+                        // The binlog client ignores the binlog position when it reads with a GTID set
+                        LOGGER.info("No GTID stored in the offset, reading the binlog from the position stored in the offset.");
+                    }
                     initializeGtidSet("");
                 }
                 else {
@@ -820,7 +828,9 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
         String upperCasedStatementBegin = removeSetStatement(sql).toUpperCase();
 
         if (upperCasedStatementBegin.startsWith("XA ")) {
-            // This is an XA transaction, and we currently ignore these and do nothing ...
+            if (upperCasedStatementBegin.startsWith("XA START")) {
+                handleXaStart(partition, offsetContext, event, command.getThreadId());
+            }
             return;
         }
         if (!TRUNCATE_STATEMENT_PATTERN.matcher(sql).matches() && schema.ddlFilter().test(sql)) {
@@ -1002,6 +1012,14 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
         String databaseName = metadata.getDatabase();
         String tableName = metadata.getTable();
         TableId tableId = new TableId(databaseName, null, tableName);
+        if (connectorConfig.isBinlogMetadataBasedSchema()) {
+            // Opt-in mode: reconstruct the table schema directly from the FULL metadata carried by this
+            // TABLE_MAP event instead of relying on a persisted schema history topic. Because a TABLE_MAP
+            // event precedes the row events for its table within every transaction (and is re-read from the
+            // transaction BEGIN when a restart resumes mid-transaction), the schema is always refreshed
+            // before the resumed row events are decoded.
+            schema.registerTableFromBinlogMetadata(metadata);
+        }
         if (schema.assignTableNumber(tableNumber, tableId)) {
             LOGGER.debug("Received update table metadata event: {}", event);
         }
@@ -1115,14 +1133,12 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
     }
 
     /**
-     * Handle a {@link EventType#XA_PREPARE} event.
+     * Handle a {@link EventType#QUERY} event with an {@code XA START} statement.
      *
      * @param event the database change data event to be processed; may not be null
      * @throws InterruptedException if this thread is interrupted while blocking
      */
-    protected void prepareTransaction(O offsetContext, Event event) throws InterruptedException {
-        LOGGER.debug("XA Prepare event: {}", event);
-        // do nothing
+    protected void handleXaStart(P partition, O offsetContext, Event event, Long threadId) throws InterruptedException {
     }
 
     protected void handleTransactionBegin(P partition, O offsetContext, Event event, Long threadId) throws InterruptedException {
@@ -1559,7 +1575,8 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
 
     protected abstract SSLMode sslModeFor(SecureConnectionMode mode);
 
-    private SSLSocketFactory getBinlogSslSocketFactory(BinlogConnectorConfig connectorConfig, BinlogConnectorConnection connection) {
+    @VisibleForTesting
+    SSLSocketFactory getBinlogSslSocketFactory(BinlogConnectorConfig connectorConfig, BinlogConnectorConnection connection) {
         String acceptedTlsVersion = connection.getSessionVariableForSslVersion();
         if (!isNullOrEmpty(acceptedTlsVersion)) {
             SSLMode sslMode = sslModeFor(connectorConfig.getSslMode());
@@ -1570,7 +1587,7 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
             final char[] trustPasswordArray = connection.connectionConfig().sslTrustStorePassword();
             final String trustFilename = connection.connectionConfig().sslTrustStore();
             KeyManager[] keyManagers = null;
-            if (keyFilename != null) {
+            if (!Strings.isNullOrBlank(keyFilename)) {
                 try {
                     KeyStore ks = connection.loadKeyStore(keyFilename, keyPasswordArray);
 
@@ -1586,7 +1603,7 @@ public abstract class BinlogStreamingChangeEventSource<P extends BinlogPartition
             TrustManager[] trustManagers;
             try {
                 KeyStore ks = null;
-                if (trustFilename != null) {
+                if (!Strings.isNullOrBlank(trustFilename)) {
                     ks = connection.loadKeyStore(trustFilename, trustPasswordArray);
                 }
 

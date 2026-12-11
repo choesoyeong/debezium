@@ -67,7 +67,7 @@ public interface ReplicationConnection extends AutoCloseable {
 
     /**
      *  Forces the connection to be created, is called by startStreaming, but can be called manually
-     *  in cases where we want the connection but not to to start streaming yet.
+     *  in cases where we want the connection but not to start streaming yet.
      *
      *  Can be called multiple times
      */
@@ -92,6 +92,16 @@ public interface ReplicationConnection extends AutoCloseable {
     }
 
     void reconnect() throws SQLException;
+
+    /**
+     * Returns whether the check performed when streaming was first started found that the stored offset
+     * does not match the replication slot or the server's WAL position.
+     *
+     * @return {@code true} if a mismatch was detected and the stored offset is still used, {@code false} otherwise
+     */
+    default boolean isOffsetSlotMismatchDetected() {
+        return false;
+    }
 
     /**
      * A builder for {@link ReplicationConnection}

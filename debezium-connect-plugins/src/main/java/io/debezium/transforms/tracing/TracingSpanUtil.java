@@ -45,7 +45,8 @@ public class TracingSpanUtil {
      * is taken from the envelope's timestamp).
      * If a trace context is provided for propagation, it is set as the parent context of the
      * created spans to enable distributed tracing.
-     * The resulting context is injected in the Kafka Connect Record headers for further propagation.
+     * The created spans are made current within the propagated context, so the context injected in the
+     * Kafka Connect Record headers for further propagation retains the propagated values (e.g. W3C baggage).
      *
      * @param <R> the subtype of {@link ConnectRecord} on which this transformation will operate
      * @param connectRecord the Connect record that is to be enriched with tracing information
@@ -57,28 +58,32 @@ public class TracingSpanUtil {
      * @return the connect record with message headers augmented with tracing information
      */
     public static <R extends ConnectRecord<R>> R traceRecord(R connectRecord, Struct envelope, Struct source, String propagatedSpanContext, String operationName) {
+        return traceRecord(connectRecord, envelope, source, propagatedSpanContext, operationName, SpanContextFormat.PROPERTIES);
+    }
+
+    public static <R extends ConnectRecord<R>> R traceRecord(R connectRecord, Struct envelope, Struct source, String propagatedSpanContext, String operationName,
+                                                             SpanContextFormat spanContextFormat) {
         SpanBuilder txLogSpanBuilder = tracer.spanBuilder(TX_LOG_WRITE_OPERATION_NAME)
                 .setSpanKind(SpanKind.INTERNAL);
 
+        Context parentSpanContext = Context.current();
         if (propagatedSpanContext != null) {
-            Properties props = PropertiesGetter.extract(propagatedSpanContext);
+            Properties props = spanContextFormat.deserialize(propagatedSpanContext);
 
-            Context parentSpanContext = openTelemetry.getPropagators().getTextMapPropagator()
-                    .extract(Context.current(), props, PropertiesGetter.INSTANCE);
+            parentSpanContext = openTelemetry.getPropagators().getTextMapPropagator()
+                    .extract(parentSpanContext, props, PropertiesGetter.INSTANCE);
 
             txLogSpanBuilder.setParent(parentSpanContext);
         }
 
         if (source != null) {
-            Long eventTimestamp = source.getInt64(AbstractSourceInfo.TIMESTAMP_KEY);
-            if (eventTimestamp != null) {
-                txLogSpanBuilder.setStartTimestamp(eventTimestamp, TimeUnit.MILLISECONDS);
-            }
+            setStartTimestamp(txLogSpanBuilder, source, AbstractSourceInfo.TIMESTAMP_NS_KEY, AbstractSourceInfo.TIMESTAMP_US_KEY,
+                    AbstractSourceInfo.TIMESTAMP_KEY);
         }
 
         Span txLogSpan = txLogSpanBuilder.startSpan();
 
-        try (Scope ignored = txLogSpan.makeCurrent()) {
+        try (Scope ignored = parentSpanContext.with(txLogSpan).makeCurrent()) {
             if (source != null) {
                 for (org.apache.kafka.connect.data.Field field : source.schema().fields()) {
                     addFieldToSpan(txLogSpan, source, field.name(), DB_FIELDS_PREFIX);
@@ -97,10 +102,10 @@ public class TracingSpanUtil {
     }
 
     private static void debeziumSpan(Struct envelope, String operationName) {
-        final Long processingTimestamp = envelope.getInt64(Envelope.FieldName.TIMESTAMP);
-        Span debeziumSpan = tracer.spanBuilder(operationName)
-                .setStartTimestamp(processingTimestamp, TimeUnit.MILLISECONDS)
-                .startSpan();
+        SpanBuilder debeziumSpanBuilder = tracer.spanBuilder(operationName);
+        setStartTimestamp(debeziumSpanBuilder, envelope, Envelope.FieldName.TIMESTAMP_NS, Envelope.FieldName.TIMESTAMP_US,
+                Envelope.FieldName.TIMESTAMP);
+        Span debeziumSpan = debeziumSpanBuilder.startSpan();
 
         try (Scope ignored = debeziumSpan.makeCurrent()) {
             addFieldToSpan(debeziumSpan, envelope, Envelope.FieldName.OPERATION, "");
@@ -109,6 +114,27 @@ public class TracingSpanUtil {
         finally {
             debeziumSpan.end();
         }
+    }
+
+    private static void setStartTimestamp(SpanBuilder spanBuilder, Struct struct, String nanosField, String microsField, String millisField) {
+        Long timestamp = getInt64IfPresent(struct, nanosField);
+        if (timestamp != null) {
+            spanBuilder.setStartTimestamp(timestamp, TimeUnit.NANOSECONDS);
+            return;
+        }
+        timestamp = getInt64IfPresent(struct, microsField);
+        if (timestamp != null) {
+            spanBuilder.setStartTimestamp(timestamp, TimeUnit.MICROSECONDS);
+            return;
+        }
+        timestamp = getInt64IfPresent(struct, millisField);
+        if (timestamp != null) {
+            spanBuilder.setStartTimestamp(timestamp, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static Long getInt64IfPresent(Struct struct, String field) {
+        return struct.schema().field(field) != null ? struct.getInt64(field) : null;
     }
 
     private static void addFieldToSpan(Span span, Struct struct, String field, String prefix) {

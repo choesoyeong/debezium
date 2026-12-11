@@ -10,7 +10,7 @@
 
     <groupId>io.debezium</groupId>
     <artifactId>debezium-build-parent</artifactId>
-    <version>3.7.0-SNAPSHOT</version>
+    <version>3.8.0-SNAPSHOT</version>
     <name>Debezium Build Aggregator</name>
     <description>Debezium is an open source change data capture platform</description>
     <packaging>pom</packaging>
@@ -79,45 +79,47 @@
         <jdk.min.version>${debezium.java.source}</jdk.min.version>
 
         <!-- Maven Plugins -->
-        <version.compiler.plugin>3.13.0</version.compiler.plugin>
+        <version.compiler.plugin>3.16.0</version.compiler.plugin>
         <version.resources.plugin>3.1.0</version.resources.plugin>
-        <version.dependency.plugin>3.1.1</version.dependency.plugin>
-        <version.enforcer.plugin>3.6.1</version.enforcer.plugin>
+        <version.dependency.plugin>3.11.0</version.dependency.plugin>
+        <version.enforcer.plugin>3.7.0</version.enforcer.plugin>
 
         <version.maven>3.9.8</version.maven>
-        <version.jar.plugin>3.5.0</version.jar.plugin>
+        <version.jar.plugin>3.5.1</version.jar.plugin>
         <version.source.plugin>3.4.0</version.source.plugin>
         <version.assembly.plugin>3.8.0</version.assembly.plugin>
         <version.war.plugin>2.5</version.war.plugin>
         <version.google.formatter.plugin>0.4</version.google.formatter.plugin>
-        <version.docker.maven.plugin>0.48.1</version.docker.maven.plugin>
-        <version.central.publishing.plugin>0.11.0</version.central.publishing.plugin>
-        <version.protoc.maven.plugin>3.8.0</version.protoc.maven.plugin>
+        <version.docker.maven.plugin>0.49.0</version.docker.maven.plugin>
+        <version.central.publishing.plugin>0.12.0</version.central.publishing.plugin>
+        <version.protoc.maven.plugin>3.11.4</version.protoc.maven.plugin>
         <version.javadoc.plugin>3.12.0</version.javadoc.plugin>
-        <version.code.formatter>2.26.0</version.code.formatter>
-        <version.surefire.plugin>3.5.5</version.surefire.plugin>
+        <version.code.formatter>2.29.0</version.code.formatter>
+        <version.surefire.plugin>3.6.1</version.surefire.plugin>
         <version.checkstyle.plugin>3.6.0</version.checkstyle.plugin>
         <version.release.plugin>2.5.3</version.release.plugin>
-        <version.impsort>1.12.0</version.impsort>
-        <version.exec.plugin>3.6.3</version.exec.plugin>
+        <version.impsort>1.13.0</version.impsort>
+        <version.exec.plugin>3.7.0</version.exec.plugin>
         <version.failsafe.plugin>${version.surefire.plugin}</version.failsafe.plugin>
         <version.checkstyle>13.2.0</version.checkstyle>
         <version.revapi.plugin>0.15.1</version.revapi.plugin>
         <!-- Should be aligned with the jandex version used in quarkus version quarkus.version.runtime -->
         <version.jandex>3.4.0</version.jandex>
         <version.revapi-java.plugin>0.28.4</version.revapi-java.plugin>
-        <version.build-helper.plugin>3.6.1</version.build-helper.plugin>
+        <version.build-helper.plugin>3.8.0</version.build-helper.plugin>
 
         <!-- Kafka and it's dependencies MUST reflect what the Kafka version uses -->
-        <version.kafka>4.3.1</version.kafka>
+        <version.kafka>4.4.0</version.kafka>
         <!--// NOTE: align strimzi-test-container with version.testcontainers below too -->
         <version.strimzi-test-container>0.115.0</version.strimzi-test-container>
         <!-- NOTE: These two versions are maintained separately due to decoupling jackson and databind for downstream -->
-        <version.jackson>2.21.2</version.jackson>
+        <version.jackson>2.21.7</version.jackson>
         <version.jackson.annotations>2.21</version.jackson.annotations>
-        <version.jackson.databind>2.21.2</version.jackson.databind>
+        <version.jackson.databind>2.21.7</version.jackson.databind>
         <version.org.slf4j>1.7.36</version.org.slf4j>
-        <version.zstd-jni>1.5.6-10</version.zstd-jni>
+        <version.zstd-jni>1.5.7-17</version.zstd-jni>
+        <!-- Must reflect the lz4-java version that Kafka clients bring at runtime -->
+        <version.lz4-java>1.11.2</version.lz4-java>
 
         <!-- Scala version used to build Kafka -->
         <version.kafka.scala>2.13</version.kafka.scala>
@@ -129,37 +131,40 @@
         <!-- ANTLR -->
         <!-- Align with Antlr runtime version pulled in via Quarkus -->
         <version.antlr>4.10.1</version.antlr>
-        <version.antlr4test.plugin>1.18</version.antlr4test.plugin>
+        <version.antlr4test.plugin>1.22</version.antlr4test.plugin>
 
         <!-- Version used in Debezium Server, Operator, etc., usually a LTS version -->
         <!-- Must be aligned with Apicurio version below -->
         <!-- Debezium Server Pravega must use the same Netty version as the one used by Quarkus -->
         <!-- The properties are intentionally separated as Quarkus testing module is not productized -->
-        <quarkus.version.runtime>3.33.2</quarkus.version.runtime>
-        <quarkus.version.test>3.33.2</quarkus.version.test>
+        <quarkus.version.runtime>3.40.1.2</quarkus.version.runtime>
+        <quarkus.version.test>3.40.1.2</quarkus.version.test>
 
         <!-- Apicurio -->
         <version.apicurio>3.2.5</version.apicurio>
         <!-- hibernate -->
-        <version.hibernate>7.2.19.Final</version.hibernate>
+        <version.hibernate>7.4.10.Final</version.hibernate>
+        <!-- Byte Buddy version required by Hibernate ORM; keep aligned with version.hibernate -->
+        <version.bytebuddy>1.18.8</version.bytebuddy>
 
         <!-- Database drivers, should align with databases -->
-        <version.postgresql.driver>42.7.13</version.postgresql.driver>
-        <version.mysql.driver>9.1.0</version.mysql.driver>
-        <version.mysql.binlog>0.41.3</version.mysql.binlog>
-        <version.singlestore.driver>1.2.11</version.singlestore.driver>
-        <version.starrocks.driver>1.1.1</version.starrocks.driver>
-        <version.mongo.driver>5.9.2</version.mongo.driver>
-        <version.sqlserver.driver>12.4.2.jre8</version.sqlserver.driver>
-        <version.db2.driver>11.5.0.0</version.db2.driver>
+        <version.postgresql.driver>42.7.15</version.postgresql.driver>
+        <version.mysql.driver>26.10.0</version.mysql.driver>
+        <version.mysql.binlog>0.42.1</version.mysql.binlog>
+        <version.tidb.driver>9.4.0</version.tidb.driver> <!-- MySQL driver used by the TiDB connector, may diverge from version.mysql.driver -->
+        <version.singlestore.driver>1.2.12</version.singlestore.driver>
+        <version.starrocks.driver>1.1.2</version.starrocks.driver>
+        <version.mongo.driver>5.14.0</version.mongo.driver>
+        <version.sqlserver.driver>13.6.2.jre11</version.sqlserver.driver>
+        <version.db2.driver>12.1.5.0</version.db2.driver>
         <version.informix.driver>15.0.1.4</version.informix.driver>
         <version.cassandra.driver>4.14.0</version.cassandra.driver>
-        <version.mariadb.driver>3.5.3</version.mariadb.driver>
+        <version.mariadb.driver>3.5.11</version.mariadb.driver>
         <version.jt400>11.1</version.jt400> <!-- IBM Toolbox for Java (JT400) for Debezium JDBC connector Db2i dialect -->
         <!-- These two should be aligned by major versions but minor could vary -->
         <!-- Oracle publishes the driver versions more frequently than the instant client -->
-        <version.oracle.driver>23.26.1.0.0</version.oracle.driver>
-        <version.oracle.instantclient>23.26.1.0.0</version.oracle.instantclient>
+        <version.oracle.driver>23.26.4.0.0</version.oracle.driver>
+        <version.oracle.instantclient>23.26.4.0.0</version.oracle.instantclient>
 
         <!-- Databases, should align with database drivers -->
         <version.mysql.server>8.2</version.mysql.server>
@@ -192,6 +197,11 @@
         <!-- Advanced statistics -->
         <version.datadog.sketches>0.8.2</version.datadog.sketches>
 
+        <!-- Static code analysis -->
+        <version.sonar.plugin>5.8.0.7211</version.sonar.plugin>
+        <version.jacoco.plugin>0.8.16</version.jacoco.plugin>
+        <version.properties.plugin>1.4.0</version.properties.plugin>
+
         <!-- Testing -->
         <opentelemetry.agent.for.testing.artifact.relative.path>io/opentelemetry/javaagent/opentelemetry-agent-for-testing/${version.opentelemetry.testing}/opentelemetry-agent-for-testing-${version.opentelemetry.testing}.jar</opentelemetry.agent.for.testing.artifact.relative.path>
 
@@ -211,6 +221,7 @@
 
     <modules>
         <module>debezium-bom</module>
+        <module>debezium-bom-overlay</module>
         <module>debezium-parent</module>
         <module>support/checkstyle</module>
         <module>support/ide-configs</module>
@@ -246,6 +257,7 @@
         <module>debezium-ai</module>
         <module>debezium-openlineage</module>
         <module>debezium-common</module>
+        <module>debezium-connector-archetype</module>
     </modules>
 
     <distributionManagement>
@@ -453,6 +465,73 @@
         </plugins>
     </build>
     <profiles>
+        <profile>
+            <id>sonar</id>
+            <!--
+                All the sonar workflow goes in here.
+
+                To run the analysis you need to have SONAR_TOKEN either in your env or pass it as an argument
+                And then run: ./mvnw clean verify -Psonar
+                Optionally: you can run it with -DskipITs
+            -->
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>properties-maven-plugin</artifactId>
+                        <version>${version.properties.plugin}</version>
+                        <executions>
+                            <execution>
+                                <id>load-sonar-properties</id>
+                                <phase>initialize</phase>
+                                <goals>
+                                    <goal>read-project-properties</goal>
+                                </goals>
+                                <configuration>
+                                    <files>
+                                        <file>${maven.multiModuleProjectDirectory}/sonar-project.properties</file>
+                                    </files>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.jacoco</groupId>
+                        <artifactId>jacoco-maven-plugin</artifactId>
+                        <version>${version.jacoco.plugin}</version>
+                        <executions>
+                            <execution>
+                                <id>prepare-agent</id>
+                                <goals>
+                                    <goal>prepare-agent</goal>
+                                </goals>
+                            </execution>
+                            <execution>
+                                <id>report</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>report</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.sonarsource.scanner.maven</groupId>
+                        <artifactId>sonar-maven-plugin</artifactId>
+                        <version>${version.sonar.plugin}</version>
+                        <executions>
+                            <execution>
+                                <id>sonar-analysis</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>sonar</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
         <profile>
             <!--
                 Keeps COPYRIGHT.txt, Aliases.txt and FilteredNames.txt sorted. These are

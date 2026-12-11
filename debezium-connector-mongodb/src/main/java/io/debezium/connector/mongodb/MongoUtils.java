@@ -5,18 +5,22 @@
  */
 package io.debezium.connector.mongodb;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
 import org.bson.BsonTimestamp;
 import org.bson.Document;
+import org.bson.conversions.Bson;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
 import com.mongodb.client.ChangeStreamIterable;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
@@ -24,11 +28,11 @@ import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.MongoIterable;
 import com.mongodb.client.model.changestream.ChangeStreamDocument;
+import com.mongodb.client.model.changestream.FullDocument;
+import com.mongodb.client.model.changestream.FullDocumentBeforeChange;
 import com.mongodb.connection.ClusterDescription;
 import com.mongodb.connection.ClusterType;
 import com.mongodb.connection.ServerDescription;
-
-import io.debezium.function.BlockingConsumer;
 
 /**
  * Utilities for working with MongoDB.
@@ -38,28 +42,7 @@ import io.debezium.function.BlockingConsumer;
 public class MongoUtils {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(MongoUtils.class);
-
-    /**
-     * Perform the given operation on each of the database names.
-     *
-     * @param client the MongoDB client; may not be null
-     * @param operation the operation to perform; may not be null
-     */
-    public static void forEachDatabaseName(MongoClient client, Consumer<String> operation) {
-        forEach(client.listDatabaseNames(), operation);
-    }
-
-    /**
-     * Perform the given operation on each of the collection names in the named database.
-     *
-     * @param client the MongoDB client; may not be null
-     * @param databaseName the name of the database; may not be null
-     * @param operation the operation to perform; may not be null
-     */
-    public static void forEachCollectionNameInDatabase(MongoClient client, String databaseName, Consumer<String> operation) {
-        MongoDatabase db = client.getDatabase(databaseName);
-        forEach(db.listCollectionNames(), operation);
-    }
+    private static final String ADMIN_DATABASE = "admin";
 
     /**
      * Perform the given operation on each of the values in the iterable container.
@@ -101,33 +84,6 @@ public class MongoUtils {
         onDatabase(client, dbName, db -> {
             if (contains(db.listCollectionNames(), collectionName)) {
                 collectionOperation.accept(db.getCollection(collectionName));
-            }
-        });
-    }
-
-    /**
-     * Perform the given operation on all of the documents inside the named collection in the named database, if the database and
-     * collection both exist. The operation is called once for each document, so if the collection exists but is empty then the
-     * function will not be called.
-     *
-     * @param client the MongoDB client; may not be null
-     * @param dbName the name of the database; may not be null
-     * @param collectionName the name of the collection; may not be null
-     * @param documentOperation the operation to perform; may not be null
-     */
-    public static void onCollectionDocuments(MongoClient client, String dbName, String collectionName,
-                                             BlockingConsumer<Document> documentOperation) {
-        onCollection(client, dbName, collectionName, collection -> {
-            try (MongoCursor<Document> cursor = collection.find().iterator()) {
-                while (cursor.hasNext()) {
-                    try {
-                        documentOperation.accept(cursor.next());
-                    }
-                    catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                }
             }
         });
     }
@@ -187,7 +143,7 @@ public class MongoUtils {
 
         if (description.getType() == ClusterType.UNKNOWN) {
             // force the connection and try again
-            client.listDatabaseNames().first(); // force the connection
+            runHelloCommand(client, ADMIN_DATABASE);
             description = client.getClusterDescription();
         }
 
@@ -204,7 +160,7 @@ public class MongoUtils {
     }
 
     /**
-     * Opens change stream based on {@link MongoDbConnectorConfig#getCaptureScope()}
+     * Opens a change stream using the configured capture scope, pipeline, and document options.
      *
      * @param client mongodb client
      * @param taskContext task context
@@ -213,38 +169,115 @@ public class MongoUtils {
     public static ChangeStreamIterable<BsonDocument> openChangeStream(MongoClient client, MongoDbTaskContext taskContext) {
         var config = taskContext.getConfig();
         final ChangeStreamPipeline pipeline = new ChangeStreamPipelineFactory(config, taskContext.getFilters().getConfig()).create();
+        return openChangeStream(client, config, pipeline.getStages());
+    }
+
+    /**
+     * Opens a change stream scoped to the configured {@code capture.scope}/{@code capture.target}, using the
+     * given pipeline and applying the configured document options.
+     *
+     * @param client mongodb client
+     * @param config connector configuration
+     * @param pipeline aggregation pipeline stages to apply on top of the change stream
+     * @return change stream iterable
+     */
+    public static ChangeStreamIterable<BsonDocument> openChangeStream(MongoClient client, MongoDbConnectorConfig config, List<? extends Bson> pipeline) {
+        final ChangeStreamIterable<BsonDocument> stream;
 
         // capture scope is database
         if (config.getCaptureScope() == MongoDbConnectorConfig.CaptureScope.DATABASE) {
             var database = config.getCaptureTarget().orElseThrow();
             LOGGER.info("Change stream is restricted to '{}' database", database);
-            return client.getDatabase(database).watch(pipeline.getStages(), BsonDocument.class);
+            stream = client.getDatabase(database).watch(pipeline, BsonDocument.class);
         }
-
         // capture scope is collection
-        if (config.getCaptureScope() == MongoDbConnectorConfig.CaptureScope.COLLECTION) {
-            var captureTarget = config.getCaptureTarget().orElseThrow();
-            var database = captureTarget.split("\\.")[0];
-            var collection = captureTarget.split("\\.")[1];
-            LOGGER.info("Change stream is restricted to '{}' collection", collection);
-            return client.getDatabase(database).getCollection(collection).watch(pipeline.getStages(), BsonDocument.class);
+        else if (config.getCaptureScope() == MongoDbConnectorConfig.CaptureScope.COLLECTION) {
+            var collectionId = CollectionId.parse(config.getCaptureTarget().orElseThrow());
+            LOGGER.info("Change stream is restricted to '{}' collection", collectionId.name());
+            stream = client.getDatabase(collectionId.dbName()).getCollection(collectionId.name()).watch(pipeline, BsonDocument.class);
+        }
+        // capture scope is deployment
+        else {
+            stream = client.watch(pipeline, BsonDocument.class);
         }
 
-        // capture scope is deployment
-        return client.watch(pipeline.getStages(), BsonDocument.class);
+        // An explicit zero would suppress documents in the initial aggregate response.
+        if (config.getQueryFetchSize() > 0) {
+            stream.batchSize(config.getQueryFetchSize());
+        }
+
+        final var postImageMode = config.getCaptureModePostImage();
+        if (postImageMode.isEnabled()) {
+            if (postImageMode.isPostImage()) {
+                stream.fullDocument(postImageMode.isRequired() ? FullDocument.REQUIRED : FullDocument.WHEN_AVAILABLE);
+            }
+            else {
+                stream.fullDocument(FullDocument.UPDATE_LOOKUP);
+            }
+        }
+        final var preImageMode = config.getCaptureModePreImage();
+        if (preImageMode.isEnabled()) {
+            stream.fullDocumentBeforeChange(preImageMode.isRequired() ? FullDocumentBeforeChange.REQUIRED : FullDocumentBeforeChange.WHEN_AVAILABLE);
+        }
+        return stream;
     }
 
     public static BsonTimestamp hello(MongoClient client, String dbName) {
-        var database = client.getDatabase(dbName);
+        return runHelloCommand(client, dbName).getTimestamp("operationTime");
+    }
+
+    private static BsonDocument runHelloCommand(MongoClient client, String dbName) {
         BsonDocument result;
         try {
-            result = database.runCommand(new Document("hello", 1), BsonDocument.class);
+            result = runReadCommand(client, dbName, new BsonDocument("hello", new BsonInt32(1)));
         }
         catch (MongoException e) {
             LOGGER.error(e.getMessage(), e);
-            result = database.runCommand(new Document("isMaster", 1), BsonDocument.class);
+            result = runReadCommand(client, dbName, new BsonDocument("isMaster", new BsonInt32(1)));
         }
-        return result.getTimestamp("operationTime");
+        return result;
+    }
+
+    private static BsonDocument runReadCommand(MongoClient client, String databaseName, BsonDocument command) {
+        return client.getDatabase(databaseName)
+                .withReadConcern(ReadConcern.DEFAULT)
+                .runCommand(command, client.getReadPreference(), BsonDocument.class);
+    }
+
+    /**
+     * Detect missing required images in an exception or its causes. Reopening the stream or re-enabling
+     * image recording cannot restore these images.
+     *
+     * <p>The server reports NoMatchingDocument (47), which is also used by unrelated operations such as
+     * PersistentTaskStore.update (see the sources below). The code alone does not identify image errors.
+     *
+     * <p>In the linked MongoDB 6.0, 7.0 and 8.0 sources, the image error messages are English string literals
+     * with no locale-dependent selection. Their wording is not a stable API: the post-image message in
+     * 6.0.0 mentions update, delete and replace events, whereas 7.0.0 and 8.0.0 mention only update events.
+     * Match the shared image-specific fragment, allowing server/driver prefixes and event details to vary.
+     * Even this fragment could change in a future server version; keep the versioned message tests and
+     * real-server required-image tests when upgrading MongoDB.
+     *
+     * @param throwable the exception to inspect; may be null
+     * @return true if a cause has both the expected error code and required-image message fragment
+     * @see <a href="https://github.com/mongodb/mongo/blob/r8.0.0/src/mongo/base/error_codes.yml#L87">NoMatchingDocument error code</a>
+     * @see <a href="https://github.com/mongodb/mongo/blob/r8.0.0/src/mongo/db/persistent_task_store.h#L220">Unrelated use of NoMatchingDocument</a>
+     * @see <a href="https://github.com/mongodb/mongo/blob/r8.0.0/src/mongo/db/pipeline/document_source_change_stream_add_pre_image.cpp#L110">Pre-image error</a>
+     * @see <a href="https://github.com/mongodb/mongo/blob/r6.0.0/src/mongo/db/pipeline/document_source_change_stream_add_post_image.cpp#L100">MongoDB 6.0.0 post-image error</a>
+     * @see <a href="https://github.com/mongodb/mongo/blob/r7.0.0/src/mongo/db/pipeline/document_source_change_stream_add_post_image.cpp#L93">MongoDB 7.0.0 post-image error</a>
+     * @see <a href="https://github.com/mongodb/mongo/blob/r8.0.0/src/mongo/db/pipeline/document_source_change_stream_add_post_image.cpp#L109">MongoDB 8.0.0 post-image error</a>
+     */
+    public static boolean isRequiredImageMissing(Throwable throwable) {
+        for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
+            if (cause instanceof MongoException mongoException && mongoException.getCode() == 47) {
+                final var message = mongoException.getMessage();
+                if (message != null && (message.contains("Change stream was configured to require a pre-image")
+                        || message.contains("Change stream was configured to require a post-image"))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private MongoUtils() {

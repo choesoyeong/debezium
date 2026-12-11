@@ -3,7 +3,7 @@
     <parent>
         <groupId>io.debezium</groupId>
         <artifactId>debezium-build-parent</artifactId>
-        <version>3.7.0-SNAPSHOT</version>
+        <version>3.8.0-SNAPSHOT</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
     <modelVersion>4.0.0</modelVersion>
@@ -21,7 +21,7 @@
         <version.jetty>12.1.11</version.jetty>
 
         <!-- Vitess dependencies -->
-        <version.vitess.grpc>23.0.0-rc1</version.vitess.grpc>
+        <version.vitess.grpc>24.0.5</version.vitess.grpc>
         <version.joda>2.10.1</version.joda>
         <version.google.protos>1.17.0</version.google.protos>
 
@@ -29,7 +29,7 @@
         <version.grpc>1.56.1</version.grpc>
 
         <!-- Tracing -->
-        <version.opentelemetry>1.62.0</version.opentelemetry>
+        <version.opentelemetry>1.67.0</version.opentelemetry>
 
         <!-- HTTP client -->
         <version.okhttp>4.8.1</version.okhttp>
@@ -47,6 +47,9 @@
 
         <!-- Redis -->
         <version.jedis>6.0.0</version.jedis>
+
+        <!-- NATS -->
+        <version.jnats>2.26.2</version.jnats>
 
         <!-- S3 -->
         <version.s3>2.53.1</version.s3>
@@ -146,6 +149,14 @@
                 <artifactId>hibernate-agroal</artifactId>
                 <version>${version.hibernate}</version>
             </dependency>
+            <!-- Hibernate ORM resolves its BytecodeProvider through ServiceLoader and needs
+                 Byte Buddy at runtime. Managed here so consumers can declare it explicitly
+                 instead of relying on the transitive dependency of hibernate-core. -->
+            <dependency>
+                <groupId>net.bytebuddy</groupId>
+                <artifactId>byte-buddy</artifactId>
+                <version>${version.bytebuddy}</version>
+            </dependency>
 
             <!-- Kafka Connect -->
             <dependency>
@@ -202,6 +213,11 @@
                 <version>${version.zstd-jni}</version>
             </dependency>
             <dependency>
+                <groupId>at.yawk.lz4</groupId>
+                <artifactId>lz4-java</artifactId>
+                <version>${version.lz4-java}</version>
+            </dependency>
+            <dependency>
                 <groupId>io.confluent</groupId>
                 <artifactId>kafka-connect-avro-converter</artifactId>
                 <version>${version.confluent.platform}</version>
@@ -253,6 +269,11 @@
                 <artifactId>wkb</artifactId>
                 <version>1.0.2</version>
             </dependency>
+            <dependency>
+                <groupId>org.locationtech.jts</groupId>
+                <artifactId>jts-core</artifactId>
+                <version>1.20.0</version>
+            </dependency>
 
             <!-- MariaDB JDBC driver -->
             <dependency>
@@ -274,8 +295,10 @@
             <!-- MongoDB Java driver -->
             <dependency>
                 <groupId>org.mongodb</groupId>
-                <artifactId>mongodb-driver-sync</artifactId>
+                <artifactId>mongodb-driver-bom</artifactId>
                 <version>${version.mongo.driver}</version>
+                <type>pom</type>
+                <scope>import</scope>
             </dependency>
 
             <!-- SQL Server driver -->
@@ -575,6 +598,13 @@
                 <groupId>redis.clients</groupId>
                 <artifactId>jedis</artifactId>
                 <version>${version.jedis}</version>
+            </dependency>
+
+            <!-- NATS Storage -->
+            <dependency>
+                <groupId>io.nats</groupId>
+                <artifactId>jnats</artifactId>
+                <version>${version.jnats}</version>
             </dependency>
             <dependency>
                 <groupId>org.apache.rocketmq</groupId>
@@ -896,6 +926,11 @@
             </dependency>
             <dependency>
                 <groupId>io.debezium</groupId>
+                <artifactId>debezium-storage-nats</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.debezium</groupId>
                 <artifactId>debezium-scripting</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -1011,12 +1046,12 @@
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.debezium</groupId>
+                <groupId>io.debezium.quarkus</groupId>
                 <artifactId>debezium-quarkus-outbox</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>io.debezium</groupId>
+                <groupId>io.debezium.quarkus</groupId>
                 <artifactId>debezium-quarkus-outbox-deployment</artifactId>
                 <version>${project.version}</version>
             </dependency>

@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.IOException;
+import java.io.StringReader;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -27,6 +28,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -60,17 +62,23 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.postgresql.PGConnection;
+import org.postgresql.copy.CopyManager;
 import org.postgresql.util.PSQLState;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.debezium.DebeziumException;
+import io.debezium.bean.StandardBeanNames;
+import io.debezium.bean.spi.BeanRegistry;
+import io.debezium.bean.spi.BeanRegistryAware;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.CommonConnectorConfig.SnapshotQueryMode;
 import io.debezium.config.Configuration;
 import io.debezium.config.EnumeratedValue;
 import io.debezium.config.Field;
 import io.debezium.connector.postgresql.PostgresConnectorConfig.LogicalDecoder;
+import io.debezium.connector.postgresql.PostgresConnectorConfig.LsnFlushMode;
 import io.debezium.connector.postgresql.PostgresConnectorConfig.SnapshotMode;
 import io.debezium.connector.postgresql.connection.AbstractMessageDecoder;
 import io.debezium.connector.postgresql.connection.Lsn;
@@ -98,7 +106,9 @@ import io.debezium.junit.SkipWhenDatabaseVersion;
 import io.debezium.junit.SkipWhenKafkaVersion;
 import io.debezium.junit.SkipWhenKafkaVersion.KafkaVersion;
 import io.debezium.junit.logging.LogInterceptor;
+import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.txmetadata.TransactionStructMaker;
+import io.debezium.processors.spi.PostProcessor;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.RelationalDatabaseSchema;
 import io.debezium.relational.RelationalSnapshotChangeEventSource;
@@ -176,6 +186,23 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
         Config validateConfig = new PostgresConnector().validate(config.asMap());
         validateConfig.configValues().forEach(configValue -> assertTrue(configValue.errorMessages().isEmpty(),
                 "Unexpected error for: " + configValue.name()));
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2924")
+    void shouldNotOpenBeanRegistryConnectionWhenNotUsed() throws Exception {
+        TestHelper.execute(SETUP_TABLES_STMT);
+        BeanConnectionCapturingPostProcessor.connection = null;
+        start(PostgresConnector.class, TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.CUSTOM_POST_PROCESSORS, "capturing")
+                .with("post.processors.capturing.type", BeanConnectionCapturingPostProcessor.class.getName())
+                .build());
+        assertConnectorIsRunning();
+        waitForStreamingRunning();
+
+        final PostgresConnection connection = BeanConnectionCapturingPostProcessor.connection;
+        assertThat(connection).isNotNull();
+        assertThat(connection.isConnected()).isFalse();
     }
 
     @Test
@@ -1251,24 +1278,32 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
 
         TestHelper.executeDDL("postgres_create_role_specific_tables.ddl");
 
-        Configuration config = TestHelper.defaultConfig()
-                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA.getValue())
-                .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.FALSE)
-                .with(PostgresConnectorConfig.REPLICA_IDENTITY_AUTOSET_VALUES, "s1.a:FULL,s2.a:DEFAULT")
-                .with(PostgresConnectorConfig.PUBLICATION_AUTOCREATE_MODE, PostgresConnectorConfig.AutoCreateMode.DISABLED.getValue())
-                .with("database.user", "role_2")
-                .with("database.password", "role_2_pass")
-                .build();
+        try {
+            Configuration config = TestHelper.defaultConfig()
+                    .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA.getValue())
+                    .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.FALSE)
+                    .with(PostgresConnectorConfig.REPLICA_IDENTITY_AUTOSET_VALUES, "s1.a:FULL,s2.a:DEFAULT")
+                    .with(PostgresConnectorConfig.PUBLICATION_AUTOCREATE_MODE, PostgresConnectorConfig.AutoCreateMode.DISABLED.getValue())
+                    .with("database.user", "role_2")
+                    .with("database.password", "role_2_pass")
+                    .build();
 
-        start(PostgresConnector.class, config);
-        assertConnectorIsRunning();
+            start(PostgresConnector.class, config);
+            assertConnectorIsRunning();
 
-        waitForStreamingRunning();
+            waitForStreamingRunning();
 
-        // Waiting for Replica Identity is updated
-        waitForAvailableRecords(5, TimeUnit.SECONDS);
+            // Waiting for Replica Identity is updated
+            waitForAvailableRecords(5, TimeUnit.SECONDS);
 
-        assertThat(logInterceptor.containsMessage(String.format("Replica identity could not be updated because of lack of privileges"))).isTrue();
+            assertThat(logInterceptor.containsMessage(String.format("Replica identity could not be updated because of lack of privileges"))).isTrue();
+        }
+        finally {
+            stopConnector();
+            // The DDL script creates the publication regardless of the decoder, so it must be
+            // dropped regardless of the decoder too, otherwise it leaks into subsequent tests.
+            TestHelper.execute("DROP PUBLICATION IF EXISTS " + ReplicationConnection.Builder.DEFAULT_PUBLICATION_NAME + ";");
+        }
     }
 
     @Test
@@ -3604,6 +3639,102 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
     }
 
     @Test
+    @FixFor("debezium/dbz#2771")
+    public void shouldPreserveNullElementsInEnumArray() throws Exception {
+        TestHelper.execute(CREATE_TABLES_STMT);
+        // Create the enum type, table, and a row BEFORE the connector starts, so it is captured by the snapshot.
+        TestHelper.execute("CREATE TYPE enum2771 AS ENUM ('plain', 'other', '')");
+        TestHelper.execute("CREATE TABLE s1.enum_array_table (pk SERIAL, v enum2771[], primary key (pk))");
+        TestHelper.execute("INSERT INTO s1.enum_array_table (pk, v) VALUES (1, ARRAY['plain'::enum2771, NULL])");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.INITIAL)
+                .with(PostgresConnectorConfig.TABLE_INCLUDE_LIST, "s1.enum_array_table")
+                .build();
+        start(PostgresConnector.class, config);
+        assertConnectorIsRunning();
+
+        // Snapshot phase: the pre-existing row must preserve its NULL element.
+        SourceRecords snapshotRecords = consumeRecordsByTopic(1);
+        List<SourceRecord> snapshotForTopic = snapshotRecords.recordsForTopic(topicName("s1.enum_array_table"));
+        assertThat(snapshotForTopic).hasSize(1);
+        Struct snapshotAfter = ((Struct) snapshotForTopic.get(0).value()).getStruct("after");
+        assertThat(snapshotAfter.schema().field("v").schema().valueSchema().isOptional()).isTrue();
+        assertThat(snapshotAfter.<Object> getArray("v")).containsExactly("plain", null);
+
+        // Streaming phase: a newly inserted row must also preserve its NULL element.
+        waitForStreamingRunning();
+        TestHelper.execute("INSERT INTO s1.enum_array_table (pk, v) VALUES (2, ARRAY['other'::enum2771, NULL])");
+
+        SourceRecords streamRecords = consumeRecordsByTopic(1);
+        List<SourceRecord> streamForTopic = streamRecords.recordsForTopic(topicName("s1.enum_array_table"));
+        assertThat(streamForTopic).hasSize(1);
+        SourceRecord streamRecord = streamForTopic.get(0);
+        assertInsert(streamRecord, PK_FIELD, 2);
+        Struct streamAfter = ((Struct) streamRecord.value()).getStruct("after");
+        assertThat(streamAfter.schema().field("v").schema().valueSchema().isOptional()).isTrue();
+        assertThat(streamAfter.<Object> getArray("v")).containsExactly("other", null);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2770")
+    public void shouldPreserveNullElementsInLtreeArray() throws Exception {
+        TestHelper.execute(CREATE_TABLES_STMT);
+        TestHelper.execute("CREATE EXTENSION IF NOT EXISTS ltree");
+        TestHelper.execute("CREATE TABLE s1.ltree_array_table (pk SERIAL, v ltree[], primary key (pk))");
+        TestHelper.execute("INSERT INTO s1.ltree_array_table (pk, v) VALUES (1, ARRAY['Top.A'::ltree, NULL])");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.INITIAL)
+                .with(PostgresConnectorConfig.TABLE_INCLUDE_LIST, "s1.ltree_array_table")
+                .build();
+        start(PostgresConnector.class, config);
+        assertConnectorIsRunning();
+
+        SourceRecords snapshotRecords = consumeRecordsByTopic(1);
+        List<SourceRecord> snapshotForTopic = snapshotRecords.recordsForTopic(topicName("s1.ltree_array_table"));
+        assertThat(snapshotForTopic).hasSize(1);
+        Struct snapshotAfter = ((Struct) snapshotForTopic.get(0).value()).getStruct("after");
+        assertThat(snapshotAfter.schema().field("v").schema().valueSchema().isOptional()).isTrue();
+        assertThat(snapshotAfter.<Object> getArray("v")).containsExactly("Top.A", null);
+
+        waitForStreamingRunning();
+        TestHelper.execute("INSERT INTO s1.ltree_array_table (pk, v) VALUES (2, ARRAY['Top.B'::ltree, NULL])");
+        SourceRecords streamRecords = consumeRecordsByTopic(1);
+        List<SourceRecord> streamForTopic = streamRecords.recordsForTopic(topicName("s1.ltree_array_table"));
+        assertThat(streamForTopic).hasSize(1);
+        SourceRecord streamRecord = streamForTopic.get(0);
+        assertInsert(streamRecord, PK_FIELD, 2);
+        Struct streamAfter = ((Struct) streamRecord.value()).getStruct("after");
+        assertThat(streamAfter.schema().field("v").schema().valueSchema().isOptional()).isTrue();
+        assertThat(streamAfter.<Object> getArray("v")).containsExactly("Top.B", null);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2772")
+    public void shouldPreserveEmptyVarbitValue() throws Exception {
+        TestHelper.execute(CREATE_TABLES_STMT);
+        TestHelper.execute("CREATE TABLE s1.varbit_table (pk SERIAL, v varbit(1), primary key (pk))");
+        TestHelper.execute("INSERT INTO s1.varbit_table (pk, v) VALUES (1, B'')");
+        TestHelper.execute("INSERT INTO s1.varbit_table (pk, v) VALUES (2, B'1')");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.INITIAL)
+                .with(PostgresConnectorConfig.TABLE_INCLUDE_LIST, "s1.varbit_table")
+                .build();
+        start(PostgresConnector.class, config);
+        assertConnectorIsRunning();
+
+        SourceRecords records = consumeRecordsByTopic(2);
+        List<SourceRecord> recs = records.recordsForTopic(topicName("s1.varbit_table"));
+        assertThat(recs).hasSize(2);
+
+        // empty B'' must be preserved as empty bytes, not NULL (the bug)
+        assertThat(((Struct) recs.get(0).value()).getStruct("after").get("v")).isEqualTo(new byte[]{});
+        assertThat(((Struct) recs.get(1).value()).getStruct("after").get("v")).isEqualTo(new byte[]{ 1 });
+    }
+
+    @Test
     @FixFor("DBZ-5204")
     public void testShouldNotCloseConnectionFetchingMetadataWithNewDataTypes() throws Exception {
         TestHelper.execute(CREATE_TABLES_STMT);
@@ -3776,40 +3907,10 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
     @FixFor("DBZ-9688")
     @SkipWhenDatabaseVersion(check = LESS_THAN, major = 11, reason = "pg_replication_slot_advance needed to manually advance slot")
     public void shouldAdvanceOffsetToSlotWithTrustSlotStrategy() throws Exception {
-        TestHelper.execute(SETUP_TABLES_STMT);
-
-        // Start connector, process initial snapshot, then stop
-        Configuration.Builder configBuilder = TestHelper.defaultConfig()
-                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.INITIAL.name())
-                .with(CommonConnectorConfig.SNAPSHOT_MODE_TABLES, "s1.a")
-                .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.FALSE);
-
-        start(PostgresConnector.class, configBuilder.build());
-        assertConnectorIsRunning();
-
-        consumeRecordsByTopic(1);
-
-        SlotState slotBeforeStop = getDefaultReplicationSlot();
-        stopConnector();
-        assertConnectorNotRunning();
-
-        // Insert more data
-        TestHelper.execute(INSERT_STMT);
-
-        // Manually advance the replication slot ahead of the stored offset
-        try (PostgresConnection connection = TestHelper.create()) {
-            connection.execute(String.format(
-                    "SELECT pg_replication_slot_advance('%s', pg_current_wal_lsn())",
-                    ReplicationConnection.Builder.DEFAULT_SLOT_NAME));
-        }
-
-        SlotState slotAfterAdvance = getDefaultReplicationSlot();
-        assertThat(slotAfterAdvance.slotLastFlushedLsn())
-                .describedAs("Slot should be advanced past original position")
-                .isGreaterThan(slotBeforeStop.slotLastFlushedLsn());
+        startAndAdvanceSlotPastOffset();
 
         // Restart with TRUST_SLOT strategy - should jump to slot position
-        configBuilder = TestHelper.defaultConfig()
+        final Configuration.Builder configBuilder = TestHelper.defaultConfig()
                 .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA.name())
                 .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.TRUE)
                 .with(PostgresConnectorConfig.OFFSET_SLOT_MISMATCH_STRATEGY, "trust_slot");
@@ -3817,6 +3918,71 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
         start(PostgresConnector.class, configBuilder.build());
         assertConnectorIsRunning();
         waitForStreamingRunning();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#1337")
+    public void shouldWarnWhenSlotIsAheadOfOffset() throws Exception {
+        final LogInterceptor logInterceptor = new LogInterceptor(PostgresReplicationConnection.class);
+
+        startAndAdvanceSlotPastOffset();
+
+        // Restart with the default strategy, which keeps using the stored offset
+        start(PostgresConnector.class, TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA.name())
+                .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.TRUE)
+                .build());
+        assertConnectorIsRunning();
+
+        Awaitility.await()
+                .atMost(TestHelper.waitTimeForRecords(), TimeUnit.SECONDS)
+                .until(() -> logInterceptor.containsWarnMessage("which is past the stored offset LSN"));
+    }
+
+    @Test
+    @FixFor("debezium/dbz#1337")
+    public void shouldNotWarnWhenSlotIsAheadOfOffsetWithTrustSlotStrategy() throws Exception {
+        final LogInterceptor logInterceptor = new LogInterceptor(PostgresReplicationConnection.class);
+        final LogInterceptor streamingInterceptor = new LogInterceptor(PostgresStreamingChangeEventSource.class);
+
+        startAndAdvanceSlotPastOffset();
+
+        start(PostgresConnector.class, TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA.name())
+                .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.TRUE)
+                .with(PostgresConnectorConfig.OFFSET_SLOT_MISMATCH_STRATEGY, "trust_slot")
+                .build());
+        assertConnectorIsRunning();
+
+        // The mismatch check runs before the replication stream is started
+        Awaitility.await()
+                .atMost(TestHelper.waitTimeForRecords(), TimeUnit.SECONDS)
+                .until(() -> streamingInterceptor.containsMessage("Searching for WAL resume position")
+                        || streamingInterceptor.containsMessage("Processing messages"));
+        assertThat(logInterceptor.containsWarnMessage("which is past the stored offset LSN")).isFalse();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#1337")
+    public void shouldNotWarnWhenSlotIsAheadOfOffsetWithDriverKeepaliveFlush() throws Exception {
+        final LogInterceptor logInterceptor = new LogInterceptor(PostgresReplicationConnection.class);
+        final LogInterceptor streamingInterceptor = new LogInterceptor(PostgresStreamingChangeEventSource.class);
+
+        startAndAdvanceSlotPastOffset();
+
+        // With driver keepalive flushing the slot is expected to move past the stored offset while idle
+        start(PostgresConnector.class, TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA.name())
+                .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.TRUE)
+                .with(PostgresConnectorConfig.LSN_FLUSH_MODE, PostgresConnectorConfig.LsnFlushMode.CONNECTOR_AND_DRIVER.getValue())
+                .build());
+        assertConnectorIsRunning();
+
+        Awaitility.await()
+                .atMost(TestHelper.waitTimeForRecords(), TimeUnit.SECONDS)
+                .until(() -> streamingInterceptor.containsMessage("Searching for WAL resume position")
+                        || streamingInterceptor.containsMessage("Processing messages"));
+        assertThat(logInterceptor.containsWarnMessage("which is past the stored offset LSN")).isFalse();
     }
 
     @Test
@@ -4127,23 +4293,38 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
     }
 
     @Test
-    void shouldFailWhenReadOnlyIsNotSupported() {
+    void shouldFailWhenReadOnlyIsNotSupported() throws InterruptedException {
+        TestHelper.execute(SETUP_TABLES_STMT);
 
-        PostgresDatabaseVersionResolver databaseVersionResolver = new PostgresDatabaseVersionResolver();
+        final var databaseVersion = new PostgresDatabaseVersionResolver().getVersion();
+        final var completionStatus = new AtomicReference<Boolean>();
+        final var completionError = new AtomicReference<Throwable>();
 
         start(PostgresConnector.class, TestHelper.defaultConfig()
                 .with(PostgresConnectorConfig.READ_ONLY_CONNECTION, true)
+                .with(PostgresConnectorConfig.TABLE_INCLUDE_LIST, "s1.a,s2.a")
                 .build(), (success, message, error) -> {
-
-                    if (databaseVersionResolver.getVersion().isLessThan(13, 0, 0)) {
-                        assertThat(error)
-                                .isInstanceOf(DebeziumException.class)
-                                .hasMessage("Read only is not supported for version minor to 13");
-                    }
-                    else {
-                        assertTrue(success);
-                    }
+                    completionError.set(error);
+                    completionStatus.set(success);
                 });
+
+        if (databaseVersion.isLessThan(13, 0, 0)) {
+            assertThat(completionStatus.get()).isFalse();
+            assertThat(completionError.get())
+                    .isInstanceOf(DebeziumException.class)
+                    .hasMessageContaining("Read only is not supported for version minor to 13");
+        }
+        else {
+            waitForStreamingRunning();
+
+            final var records = consumeRecordsByTopic(2);
+            assertThat(records.allRecordsInOrder()).hasSize(2);
+            assertThat(records.topics()).hasSize(2);
+
+            stopConnector();
+            assertThat(completionStatus.get()).isTrue();
+            assertThat(completionError.get()).isNull();
+        }
     }
 
     @Test
@@ -4215,6 +4396,70 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
         // than receiving a record.
         SourceRecords recordsAfterRestart = consumeRecordsByTopic(1);
         assertThat(recordsAfterRestart.allRecordsInOrder().size()).isEqualTo(0);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2894")
+    void shouldNotEmitRowAlreadyProcessedAtStoredLsnAgain() throws Exception {
+        // The decoderbufs plugin reports the BEGIN of a transaction and the rows of a COPY at the
+        // same LSN, so a restart in the middle of such a transaction replays the BEGIN together
+        // with the rows that were already processed. The BEGIN is not an event
+        // lsn_events_processed counts, so it must not use up one of the skips that are reserved
+        // for the rows which were already processed.
+        TestHelper.execute(
+                "DROP SCHEMA IF EXISTS s1 CASCADE;",
+                "CREATE SCHEMA s1;",
+                "CREATE TABLE s1.copy_tbl (pk integer PRIMARY KEY, aa integer);");
+
+        Configuration.Builder configBuilder = TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA)
+                .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.FALSE)
+                .with(PostgresConnectorConfig.LSN_FLUSH_MODE, LsnFlushMode.MANUAL.getValue())
+                .with(PostgresConnectorConfig.TABLE_INCLUDE_LIST, "s1.copy_tbl");
+
+        // The connector is stopped when the third row arrives, so that the stored offset describes
+        // the two rows which were already processed.
+        CountDownLatch latch = new CountDownLatch(1);
+        DebeziumEngine.CompletionCallback completionCallback = (success, message, error) -> {
+            if (error != null) {
+                latch.countDown();
+            }
+            else {
+                fail("A controlled exception was expected....");
+            }
+        };
+        start(PostgresConnector.class, configBuilder.build(), completionCallback, stopOnPKPredicate(3));
+        waitForStreamingRunning();
+
+        // The three rows are copied in one transaction, so that they share the LSN with the BEGIN.
+        try (PostgresConnection connection = TestHelper.create()) {
+            final CopyManager copyManager = connection.connection().unwrap(PGConnection.class).getCopyAPI();
+            copyManager.copyIn("COPY s1.copy_tbl (pk, aa) FROM STDIN WITH (FORMAT csv)", new StringReader("1,1\n2,2\n3,3\n"));
+        }
+
+        // wait until we know we've raised the exception AND the engine has been shutdown
+        if (!latch.await(TestHelper.waitTimeForRecords() * 5, TimeUnit.SECONDS)) {
+            fail("did not reach stop condition in time");
+        }
+        assertConnectorNotRunning();
+        // just drain all the records
+        consumeAvailableRecords(record -> {
+        });
+        // stop the engine altogether
+        stopConnector();
+        // make sure there are no records to consume
+        assertNoRecordsToConsume();
+
+        // start the connector back up, it resumes from the stored offset and replays the transaction
+        start(PostgresConnector.class, configBuilder.build());
+        assertConnectorIsRunning();
+
+        // Only the row that was not processed before may be emitted again. Note consumeRecordsByTopic(2)
+        // is expected to return due to consumer timeout rather than receiving a second record.
+        SourceRecords recordsAfterRestart = consumeRecordsByTopic(2);
+        assertThat(recordsAfterRestart.allRecordsInOrder()).hasSize(1);
+        final Struct value = (Struct) recordsAfterRestart.allRecordsInOrder().get(0).value();
+        assertThat(value.getStruct("after").getInt32("pk")).isEqualTo(3);
     }
 
     /**
@@ -4321,6 +4566,38 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
         waitForStreamingRunning("postgres", TestHelper.TEST_SERVER);
     }
 
+    private void startAndAdvanceSlotPastOffset() throws Exception {
+        TestHelper.execute(SETUP_TABLES_STMT);
+
+        // Start connector, process initial snapshot, then stop
+        start(PostgresConnector.class, TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.INITIAL.name())
+                .with(CommonConnectorConfig.SNAPSHOT_MODE_TABLES, "s1.a")
+                .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.FALSE)
+                .build());
+        assertConnectorIsRunning();
+
+        consumeRecordsByTopic(1);
+
+        final SlotState slotBeforeStop = getDefaultReplicationSlot();
+        stopConnector();
+        assertConnectorNotRunning();
+
+        // Insert more data
+        TestHelper.execute(INSERT_STMT);
+
+        // Manually advance the replication slot ahead of the stored offset
+        try (PostgresConnection connection = TestHelper.create()) {
+            connection.execute(String.format(
+                    "SELECT pg_replication_slot_advance('%s', pg_current_wal_lsn())",
+                    ReplicationConnection.Builder.DEFAULT_SLOT_NAME));
+        }
+
+        assertThat(getDefaultReplicationSlot().slotLastFlushedLsn())
+                .describedAs("Slot should be advanced past original position")
+                .isGreaterThan(slotBeforeStop.slotLastFlushedLsn());
+    }
+
     @Test
     @FixFor("DBZ-9427")
     public void shouldValidateGuardrailLimitsExceedsMaximumTables() throws Exception {
@@ -4358,6 +4635,11 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
             assertThat(error).isNull();
         });
         assertConnectorIsRunning();
+        waitForStreamingRunning();
+
+        final var records = consumeRecordsByTopic(10);
+        assertThat(records.allRecordsInOrder()).hasSize(10);
+        assertThat(records.topics()).hasSize(10);
         assertThat(logInterceptor.containsWarnMessage("Guardrail limit exceeded")).isTrue();
     }
 
@@ -4712,7 +4994,8 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
     public void testShouldFailTaskWhenRoleCannotLogin() throws Exception {
         // Start from a clean slate and create the database objects + a dedicated user
         TestHelper.dropAllSchemas();
-        TestHelper.dropPublication();
+        // Drop unconditionally, other tests may leave the publication behind regardless of the decoder
+        TestHelper.execute("DROP PUBLICATION IF EXISTS " + ReplicationConnection.Builder.DEFAULT_PUBLICATION_NAME + ";");
         TestHelper.dropDefaultReplicationSlot();
         TestHelper.executeDDL("postgres_create_tables.ddl");
 
@@ -4723,12 +5006,12 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
                 "GRANT ALL ON ALL TABLES IN SCHEMA public TO canarytest;",
                 "GRANT USAGE ON SCHEMA public TO canarytest;");
 
-        // Pre-create the publication as superuser so the non-superuser 'canarytest'
-        // does not need to run CREATE PUBLICATION ... FOR ALL TABLES (which requires superuser).
-        TestHelper.execute("CREATE PUBLICATION " + ReplicationConnection.Builder.DEFAULT_PUBLICATION_NAME
-                + " FOR ALL TABLES;");
-
         try {
+            // Pre-create the publication as superuser so the non-superuser 'canarytest'
+            // does not need to run CREATE PUBLICATION ... FOR ALL TABLES (which requires superuser).
+            // Only pgoutput uses a publication.
+            TestHelper.createPublicationForAllTables();
+
             Configuration config = TestHelper.defaultConfig()
                     .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA)
                     .with(PostgresConnectorConfig.SLOT_NAME, ReplicationConnection.Builder.DEFAULT_SLOT_NAME)
@@ -4781,4 +5064,92 @@ public class PostgresConnectorIT extends AbstractAsyncEngineConnectorTest {
             TestHelper.dropPublication();
         }
     }
+
+    /**
+     * Captures the {@code JDBC_CONNECTION} bean so a test can check whether it has been connected.
+     */
+    public static class BeanConnectionCapturingPostProcessor implements PostProcessor, BeanRegistryAware {
+        static volatile PostgresConnection connection;
+
+        @Override
+        public void injectBeanRegistry(BeanRegistry beanRegistry) {
+            connection = beanRegistry.lookupByName(StandardBeanNames.JDBC_CONNECTION, PostgresConnection.class);
+        }
+
+        @Override
+        public void configure(Map<String, ?> properties) {
+        }
+
+        @Override
+        public void apply(Object key, Struct value) {
+        }
+
+        @Override
+        public void close() {
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2430")
+    @SkipWhenDatabaseVersion(check = LESS_THAN, major = 13, reason = "max_slot_wal_keep_size and wal_status need PostgreSQL 13")
+    public void testShouldFailTaskWhenReplicationSlotIsInvalidated() throws Exception {
+        TestHelper.dropAllSchemas();
+        TestHelper.dropPublication();
+        TestHelper.dropDefaultReplicationSlot();
+        TestHelper.execute(CREATE_TABLES_STMT);
+
+        final Configuration config = TestHelper.defaultConfig()
+                .with(PostgresConnectorConfig.SNAPSHOT_MODE, SnapshotMode.NO_DATA)
+                .with(PostgresConnectorConfig.SLOT_NAME, ReplicationConnection.Builder.DEFAULT_SLOT_NAME)
+                .with(PostgresConnectorConfig.DROP_SLOT_ON_STOP, Boolean.FALSE)
+                .build();
+
+        try {
+            // First run: stream one change so an offset is stored, then stop and keep the slot
+            start(PostgresConnector.class, config);
+            assertConnectorIsRunning();
+            waitForStreamingRunning("postgres", TestHelper.TEST_SERVER);
+            TestHelper.execute("INSERT INTO s2.a (aa) VALUES (1);");
+            consumeRecordsByTopic(1);
+            stopConnector();
+
+            // Push the inactive slot to wal_status = 'lost'
+            try (PostgresConnection conn = TestHelper.create()) {
+                conn.execute("ALTER SYSTEM SET max_slot_wal_keep_size = 0;", "SELECT pg_reload_conf();");
+                Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofSeconds(1)).until(() -> {
+                    conn.execute("INSERT INTO s2.a (aa) VALUES (2);", "SELECT pg_switch_wal();", "CHECKPOINT;");
+                    return conn.queryAndMap(
+                            "SELECT wal_status FROM pg_replication_slots WHERE slot_name = '" + ReplicationConnection.Builder.DEFAULT_SLOT_NAME + "'",
+                            rs -> rs.next() && "lost".equals(rs.getString(1)));
+                });
+                conn.execute("ALTER SYSTEM RESET max_slot_wal_keep_size;", "SELECT pg_reload_conf();");
+            }
+
+            // Second run: the task must FAIL, not restart itself in a RUNNING-looking loop
+            final LogInterceptor interceptor = new LogInterceptor(ErrorHandler.class);
+            final CountDownLatch latch = new CountDownLatch(1);
+            final DebeziumEngine.CompletionCallback completionCallback = (success, message, error) -> {
+                if (!success && error != null) {
+                    latch.countDown();
+                }
+            };
+            start(PostgresConnector.class, config, completionCallback);
+
+            if (!latch.await(TestHelper.waitTimeForRecords() * 15L, TimeUnit.SECONDS)) {
+                fail("Connector task did not fail after the replication slot was invalidated");
+            }
+            assertConnectorNotRunning();
+            // ErrorHandler logs this only when it decides to restart on a retriable error
+            assertThat(interceptor.containsMessage("retries will be attempted")).isFalse();
+        }
+        finally {
+            stopConnector();
+            try (PostgresConnection conn = TestHelper.create()) {
+                conn.execute("ALTER SYSTEM RESET max_slot_wal_keep_size;", "SELECT pg_reload_conf();");
+                conn.execute("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE wal_status = 'lost' AND NOT active");
+            }
+            TestHelper.dropDefaultReplicationSlot();
+        }
+    }
+
 }

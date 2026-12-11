@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test;
 
 import io.debezium.data.Envelope;
 import io.debezium.data.geometry.Geometry;
+import io.debezium.doc.FixFor;
 import io.debezium.util.HexConverter;
 
 /**
@@ -111,9 +112,9 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformPointGeometryWkbToEwkb() {
 
-        assertFormatTransformation(4326, POINT_GEO_WKB_HEX, POINT_GEO_EWKB_HEX);
+        assertFormatTransformation("ewkb", 4326, POINT_GEO_WKB_HEX, POINT_GEO_EWKB_HEX);
 
-        assertNullSridLeftUnchanged(POINT_GEO_WKB_HEX);
+        assertNullSridLeftUnchanged("ewkb", POINT_GEO_WKB_HEX);
 
     }
 
@@ -123,7 +124,7 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformPointGeometryEwkbToWkb() {
 
-        assertFormatTransformation(4326, POINT_GEO_EWKB_HEX, POINT_GEO_WKB_HEX);
+        assertFormatTransformation(null, 4326, POINT_GEO_EWKB_HEX, POINT_GEO_WKB_HEX);
 
     }
 
@@ -133,9 +134,9 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformLineStringWkbToEwkb() {
 
-        assertFormatTransformation(4326, LINE_STRING_GEO_WKB_HEX, LINE_STRING_GEO_EWKB_HEX);
+        assertFormatTransformation("ewkb", 4326, LINE_STRING_GEO_WKB_HEX, LINE_STRING_GEO_EWKB_HEX);
 
-        assertNullSridLeftUnchanged(LINE_STRING_GEO_WKB_HEX);
+        assertNullSridLeftUnchanged("ewkb", LINE_STRING_GEO_WKB_HEX);
     }
 
     /**
@@ -144,7 +145,7 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformLineStringEWkbToWkb() {
 
-        assertFormatTransformation(4326, LINE_STRING_GEO_EWKB_HEX, LINE_STRING_GEO_WKB_HEX);
+        assertFormatTransformation(null, 4326, LINE_STRING_GEO_EWKB_HEX, LINE_STRING_GEO_WKB_HEX);
 
     }
 
@@ -154,9 +155,9 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformPolygonWkbToEwkb() {
 
-        assertFormatTransformation(4326, POLYGON_GEO_WKB_HEX, POLYGON_GEO_EWKB_HEX);
+        assertFormatTransformation("ewkb", 4326, POLYGON_GEO_WKB_HEX, POLYGON_GEO_EWKB_HEX);
 
-        assertNullSridLeftUnchanged(POLYGON_GEO_WKB_HEX);
+        assertNullSridLeftUnchanged("ewkb", POLYGON_GEO_WKB_HEX);
     }
 
     /**
@@ -165,7 +166,7 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformPolygonEWkbToWkb() {
 
-        assertFormatTransformation(4326, POLYGON_GEO_EWKB_HEX, POLYGON_GEO_WKB_HEX);
+        assertFormatTransformation(null, 4326, POLYGON_GEO_EWKB_HEX, POLYGON_GEO_WKB_HEX);
 
     }
 
@@ -175,9 +176,9 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformMultiPolygonWkbToEwkb() {
 
-        assertFormatTransformation(4326, MULTI_POLYGON_GEO_WKB_HEX, MULTI_POLYGON_GEO_EWKB_HEX);
+        assertFormatTransformation("ewkb", 4326, MULTI_POLYGON_GEO_WKB_HEX, MULTI_POLYGON_GEO_EWKB_HEX);
 
-        assertNullSridLeftUnchanged(MULTI_POLYGON_GEO_WKB_HEX);
+        assertNullSridLeftUnchanged("ewkb", MULTI_POLYGON_GEO_WKB_HEX);
     }
 
     /**
@@ -186,7 +187,7 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformMultiPolygonEWkbToWkb() {
 
-        assertFormatTransformation(4326, MULTI_POLYGON_GEO_EWKB_HEX, MULTI_POLYGON_GEO_WKB_HEX);
+        assertFormatTransformation(null, 4326, MULTI_POLYGON_GEO_EWKB_HEX, MULTI_POLYGON_GEO_WKB_HEX);
 
     }
 
@@ -196,9 +197,9 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformPolygonWithMultipleRingsWkbToEwkb() {
 
-        assertFormatTransformation(4326, POLYGON_MULTIPLE_RINGS_GEO_WKB_HEX, POLYGON_MULTIPLE_RINGS_GEO_EWKB_HEX);
+        assertFormatTransformation("ewkb", 4326, POLYGON_MULTIPLE_RINGS_GEO_WKB_HEX, POLYGON_MULTIPLE_RINGS_GEO_EWKB_HEX);
 
-        assertNullSridLeftUnchanged(POLYGON_MULTIPLE_RINGS_GEO_WKB_HEX);
+        assertNullSridLeftUnchanged("ewkb", POLYGON_MULTIPLE_RINGS_GEO_WKB_HEX);
     }
 
     /**
@@ -207,7 +208,7 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformPolygonWithMultipleRingsEWkbToWkb() {
 
-        assertFormatTransformation(4326, POLYGON_MULTIPLE_RINGS_GEO_EWKB_HEX, POLYGON_MULTIPLE_RINGS_GEO_WKB_HEX);
+        assertFormatTransformation(null, 4326, POLYGON_MULTIPLE_RINGS_GEO_EWKB_HEX, POLYGON_MULTIPLE_RINGS_GEO_WKB_HEX);
 
     }
 
@@ -217,9 +218,9 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformMultiLineStringWkbToEwkb() {
 
-        assertFormatTransformation(4326, MULTI_LINE_STRING_GEO_WKB_HEX, MULTI_LINE_STRING_GEO_EWKB_HEX);
+        assertFormatTransformation("ewkb", 4326, MULTI_LINE_STRING_GEO_WKB_HEX, MULTI_LINE_STRING_GEO_EWKB_HEX);
 
-        assertNullSridLeftUnchanged(MULTI_LINE_STRING_GEO_WKB_HEX);
+        assertNullSridLeftUnchanged("ewkb", MULTI_LINE_STRING_GEO_WKB_HEX);
     }
 
     /**
@@ -228,7 +229,7 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformMultiLineStringEWkbToWkb() {
 
-        assertFormatTransformation(4326, MULTI_LINE_STRING_GEO_EWKB_HEX, MULTI_LINE_STRING_GEO_WKB_HEX);
+        assertFormatTransformation(null, 4326, MULTI_LINE_STRING_GEO_EWKB_HEX, MULTI_LINE_STRING_GEO_WKB_HEX);
 
     }
 
@@ -238,9 +239,9 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformGeometryCollectionWkbToEwkb() {
 
-        assertFormatTransformation(4326, GEOMETRY_COLLECTION_WKB_HEX, GEOMETRY_COLLECTION_EWKB_HEX);
+        assertFormatTransformation("ewkb", 4326, GEOMETRY_COLLECTION_WKB_HEX, GEOMETRY_COLLECTION_EWKB_HEX);
 
-        assertNullSridLeftUnchanged(GEOMETRY_COLLECTION_WKB_HEX);
+        assertNullSridLeftUnchanged("ewkb", GEOMETRY_COLLECTION_WKB_HEX);
     }
 
     /**
@@ -249,7 +250,7 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformGeometryCollectionEWkbToWkb() {
 
-        assertFormatTransformation(4326, GEOMETRY_COLLECTION_EWKB_HEX, GEOMETRY_COLLECTION_WKB_HEX);
+        assertFormatTransformation(null, 4326, GEOMETRY_COLLECTION_EWKB_HEX, GEOMETRY_COLLECTION_WKB_HEX);
 
     }
 
@@ -259,9 +260,9 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformMultiPointWkbToEwkb() {
 
-        assertFormatTransformation(4326, MULTI_POINT_GEO_WKB_HEX, MULTI_POINT_GEO_EWKB_HEX);
+        assertFormatTransformation("ewkb", 4326, MULTI_POINT_GEO_WKB_HEX, MULTI_POINT_GEO_EWKB_HEX);
 
-        assertNullSridLeftUnchanged(MULTI_POINT_GEO_WKB_HEX);
+        assertNullSridLeftUnchanged("ewkb", MULTI_POINT_GEO_WKB_HEX);
     }
 
     /**
@@ -270,7 +271,7 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformMultiPointEWkbToWkb() {
 
-        assertFormatTransformation(4326, MULTI_POINT_GEO_EWKB_HEX, MULTI_POINT_GEO_WKB_HEX);
+        assertFormatTransformation(null, 4326, MULTI_POINT_GEO_EWKB_HEX, MULTI_POINT_GEO_WKB_HEX);
 
     }
 
@@ -280,9 +281,9 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformEmptyGeometryWkbToEwkb() {
 
-        assertFormatTransformation(4326, EMPTY_GEOMETRY_WKB_HEX, EMPTY_GEOMETRY_EWKB_HEX);
+        assertFormatTransformation("ewkb", 4326, EMPTY_GEOMETRY_WKB_HEX, EMPTY_GEOMETRY_EWKB_HEX);
 
-        assertNullSridLeftUnchanged(EMPTY_GEOMETRY_WKB_HEX);
+        assertNullSridLeftUnchanged("ewkb", EMPTY_GEOMETRY_WKB_HEX);
     }
 
     /**
@@ -291,19 +292,66 @@ public class GeometryFormatTransformerTest {
     @Test
     public void testTransformEmptyGeometryEWkbToWkb() {
 
-        assertFormatTransformation(4326, EMPTY_GEOMETRY_EWKB_HEX, EMPTY_GEOMETRY_WKB_HEX);
+        assertFormatTransformation(null, 4326, EMPTY_GEOMETRY_EWKB_HEX, EMPTY_GEOMETRY_WKB_HEX);
 
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2904")
+    public void testWkbLeftUnchangedWithDefaultFormat() {
+        assertFormatTransformation(null, 4326, POINT_GEO_WKB_HEX, POINT_GEO_WKB_HEX);
+        assertFormatTransformation(null, 4326, MULTI_POLYGON_GEO_WKB_HEX, MULTI_POLYGON_GEO_WKB_HEX);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2904")
+    public void testWkbLeftUnchangedWithWkbFormat() {
+        assertFormatTransformation("wkb", 4326, POINT_GEO_WKB_HEX, POINT_GEO_WKB_HEX);
+        assertFormatTransformation("wkb", 4326, POINT_GEO_EWKB_HEX, POINT_GEO_WKB_HEX);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2904")
+    public void testEwkbLeftUnchangedWithEwkbFormat() {
+        assertFormatTransformation("EWKB", 4326, POINT_GEO_EWKB_HEX, POINT_GEO_EWKB_HEX);
+        assertFormatTransformation("EWKB", 4326, MULTI_POLYGON_GEO_EWKB_HEX, MULTI_POLYGON_GEO_EWKB_HEX);
+        assertFormatTransformation("EWKB", 4326, POINT_GEO_WKB_HEX, POINT_GEO_EWKB_HEX);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3268")
+    public void testNullFieldWithDefaultLeftNull() {
+        final Schema schema = SchemaBuilder.struct()
+                .field("id", Schema.INT8_SCHEMA)
+                .field("geo", Geometry.schema())
+                .field("note", SchemaBuilder.string().optional().defaultValue("dflt").build())
+                .field("code", SchemaBuilder.string().defaultValue("x").build())
+                .build();
+
+        final Struct value = new Struct(schema);
+        value.put("id", (byte) 1);
+        value.put("geo", Geometry.createValue(Geometry.schema(), HexConverter.convertFromHex(POINT_GEO_EWKB_HEX), 4326));
+        value.put("note", null);
+
+        configureTransformer(null);
+        final SourceRecord transformedRecord = geometryFormatTransformer.apply(new SourceRecord(new HashMap<>(), new HashMap<>(), "db.server1.table1", schema, value));
+        final Struct transformedValue = requireStruct(transformedRecord.value(), "value should be a struct");
+
+        assertThat(transformedValue.getWithoutDefault("note")).isNull();
+        assertThat(transformedValue.getWithoutDefault("code")).isNull();
+        assertThat(HexConverter.convertToHexString(transformedValue.getStruct("geo").getBytes(Geometry.WKB_FIELD))).isEqualTo(POINT_GEO_WKB_HEX);
     }
 
     /**
      * Helper method to assert that the geometry WKB is converted to EWKB and vice versa for envelop payloads and flattened payloads.
+     * @param format the configured target format, or {@code null} to use the default
      * @param srid spacial reference id
      * @param inputFormatValue  can be WKB or EWKB
      * @param outputFormatValue  can be WKB or EWKB
      */
-    private void assertFormatTransformation(Integer srid, String inputFormatValue, String outputFormatValue) {
-        applyTransformEnvelopePayload(srid, inputFormatValue, outputFormatValue);
-        applyTransformFlattenedPayload(srid, inputFormatValue, outputFormatValue);
+    private void assertFormatTransformation(String format, Integer srid, String inputFormatValue, String outputFormatValue) {
+        applyTransformEnvelopePayload(format, srid, inputFormatValue, outputFormatValue);
+        applyTransformFlattenedPayload(format, srid, inputFormatValue, outputFormatValue);
 
     }
 
@@ -311,22 +359,35 @@ public class GeometryFormatTransformerTest {
      * Helper method to assert that a WKB->EWKB transformation of a geometry with no SRID leaves the value
      * unchanged. Native (non-PostGIS) geometric types carry a null SRID, which EWKB cannot represent, so
      * the transform is a no-op rather than a hard failure.
+     * @param format the configured target format, or {@code null} to use the default
      * @param wkb well-known-binary
      */
-    private void assertNullSridLeftUnchanged(String wkb) {
-        applyTransformEnvelopePayloadUnchanged(wkb);
-        applyTransformFlattenedPayloadUnchanged(wkb);
+    private void assertNullSridLeftUnchanged(String format, String wkb) {
+        applyTransformEnvelopePayloadUnchanged(format, wkb);
+        applyTransformFlattenedPayloadUnchanged(format, wkb);
+    }
+
+    /**
+     * Configures the transformer with the given target format.
+     * @param format the configured target format, or {@code null} to use the default
+     */
+    private void configureTransformer(String format) {
+        final Map<String, String> properties = new HashMap<>();
+        if (format != null) {
+            properties.put("format", format);
+        }
+        geometryFormatTransformer.configure(properties);
     }
 
     /**
      * Helper method to create a SourceRecord with flattened payload.
+     * @param format the configured target format, or {@code null} to use the default
      * @param srid spatial reference id
      * @param inputFormatValue can be WKB or EWKB
      * @return SourceRecord
      */
-    private SourceRecord getFlattenedPayload(Integer srid, String inputFormatValue) {
-        final Map<String, String> properties = new HashMap<>();
-        geometryFormatTransformer.configure(properties);
+    private SourceRecord getFlattenedPayload(String format, Integer srid, String inputFormatValue) {
+        configureTransformer(format);
 
         final byte[] wkbBytes = HexConverter.convertFromHex(inputFormatValue);
         final Struct payload = new Struct(RECORD_SCHEMA);
@@ -344,13 +405,13 @@ public class GeometryFormatTransformerTest {
 
     /**
      * Helper method to create a SourceRecord with envelope payload.
+     * @param format the configured target format, or {@code null} to use the default
      * @param srid spatial reference id
      * @param wkb well-known-binary
      * @return SourceRecord
      */
-    private SourceRecord getEnvelopPayload(Integer srid, String wkb) {
-        final Map<String, String> properties = new HashMap<>();
-        geometryFormatTransformer.configure(properties);
+    private SourceRecord getEnvelopPayload(String format, Integer srid, String wkb) {
+        configureTransformer(format);
 
         final byte[] wkbBytes = HexConverter.convertFromHex(wkb);
 
@@ -381,13 +442,14 @@ public class GeometryFormatTransformerTest {
 
     /**
      * Applies the geometry format transformation to a SourceRecord with flattened payload and asserts the result.
+     * @param format the configured target format, or {@code null} to use the default
      * @param srid spacial reference id
      * @param inputFormatValue can be WKB or EWKB
      * @param expectedOutputFormatValue can be WKB or EWKB
      */
-    private void applyTransformFlattenedPayload(Integer srid, String inputFormatValue, String expectedOutputFormatValue) {
+    private void applyTransformFlattenedPayload(String format, Integer srid, String inputFormatValue, String expectedOutputFormatValue) {
 
-        final SourceRecord record = getFlattenedPayload(srid, inputFormatValue);
+        final SourceRecord record = getFlattenedPayload(format, srid, inputFormatValue);
 
         final SourceRecord transformedRecord = geometryFormatTransformer.apply(record);
 
@@ -405,13 +467,14 @@ public class GeometryFormatTransformerTest {
 
     /**
      * Applies the geometry format transformation to a SourceRecord with envelope payload and asserts the result.
+     * @param format the configured target format, or {@code null} to use the default
      * @param srid spacial reference id
      * @param inputFormatValue can be WKB or EWKB
      * @param outputFormatValue can be WKB or EWKB
      */
-    private void applyTransformEnvelopePayload(Integer srid, String inputFormatValue, String outputFormatValue) {
+    private void applyTransformEnvelopePayload(String format, Integer srid, String inputFormatValue, String outputFormatValue) {
 
-        SourceRecord record = getEnvelopPayload(srid, inputFormatValue);
+        SourceRecord record = getEnvelopPayload(format, srid, inputFormatValue);
 
         final SourceRecord transformedRecord = geometryFormatTransformer.apply(record);
 
@@ -430,10 +493,11 @@ public class GeometryFormatTransformerTest {
     /**
      * Applies the geometry format transformation to a flattened payload whose geometry has no SRID and
      * asserts the WKB is returned unchanged.
+     * @param format the configured target format, or {@code null} to use the default
      * @param wkb well-known-binary
      */
-    private void applyTransformFlattenedPayloadUnchanged(String wkb) {
-        final SourceRecord record = getFlattenedPayload(null, wkb);
+    private void applyTransformFlattenedPayloadUnchanged(String format, String wkb) {
+        final SourceRecord record = getFlattenedPayload(format, null, wkb);
 
         final SourceRecord transformedRecord = geometryFormatTransformer.apply(record);
         final Struct transformedValue = requireStruct(transformedRecord.value(), "value should be a struct");
@@ -446,10 +510,11 @@ public class GeometryFormatTransformerTest {
     /**
      * Applies the geometry format transformation to an envelope payload whose geometry has no SRID and
      * asserts the WKB is returned unchanged.
+     * @param format the configured target format, or {@code null} to use the default
      * @param wkb well-known-binary
      */
-    private void applyTransformEnvelopePayloadUnchanged(String wkb) {
-        final SourceRecord record = getEnvelopPayload(null, wkb);
+    private void applyTransformEnvelopePayloadUnchanged(String format, String wkb) {
+        final SourceRecord record = getEnvelopPayload(format, null, wkb);
 
         final SourceRecord transformedRecord = geometryFormatTransformer.apply(record);
         final Struct transformedValue = requireStruct(transformedRecord.value(), "value should be a struct");
@@ -458,5 +523,53 @@ public class GeometryFormatTransformerTest {
         final Struct geo = transformedAfter.getStruct("geo");
         assertThat(HexConverter.convertToHexString(geo.getBytes(Geometry.WKB_FIELD))).isEqualTo(wkb);
         assertThat(geo.get(Geometry.SRID_FIELD)).isNull();
+    }
+
+    /**
+     * Test that transforming multiple sequential records with alternating formats (EWKB and WKB)
+     * using a single configured transformer instance correctly converts each record without
+     * mutating transformer state.
+     */
+    @Test
+    @FixFor("debezium/dbz#2706")
+    public void testSequentialInterleavedRecords() {
+        final GeometryFormatTransformer<SourceRecord> transformer = new GeometryFormatTransformer<>();
+        transformer.configure(new HashMap<>());
+
+        // Record 1: EWKB -> should be converted to WKB
+        final byte[] ewkbBytes1 = HexConverter.convertFromHex(POINT_GEO_EWKB_HEX);
+        final Struct payload1 = new Struct(RECORD_SCHEMA);
+        payload1.put("id", (byte) 1);
+        payload1.put("geo", Geometry.createValue(Geometry.schema(), ewkbBytes1, 4326));
+        final SourceRecord record1 = new SourceRecord(
+                new HashMap<>(), new HashMap<>(), "db.server1.table1", payload1.schema(), payload1);
+
+        final SourceRecord transformed1 = transformer.apply(record1);
+        final Struct geo1 = requireStruct(transformed1.value(), "value should be a struct").getStruct("geo");
+        assertThat(HexConverter.convertToHexString(geo1.getBytes(Geometry.WKB_FIELD))).isEqualTo(POINT_GEO_WKB_HEX);
+
+        // Record 2: WKB -> should be left unchanged, as WKB is the configured format
+        final byte[] wkbBytes2 = HexConverter.convertFromHex(POINT_GEO_WKB_HEX);
+        final Struct payload2 = new Struct(RECORD_SCHEMA);
+        payload2.put("id", (byte) 2);
+        payload2.put("geo", Geometry.createValue(Geometry.schema(), wkbBytes2, 4326));
+        final SourceRecord record2 = new SourceRecord(
+                new HashMap<>(), new HashMap<>(), "db.server1.table1", payload2.schema(), payload2);
+
+        final SourceRecord transformed2 = transformer.apply(record2);
+        final Struct geo2 = requireStruct(transformed2.value(), "value should be a struct").getStruct("geo");
+        assertThat(HexConverter.convertToHexString(geo2.getBytes(Geometry.WKB_FIELD))).isEqualTo(POINT_GEO_WKB_HEX);
+
+        // Record 3: EWKB -> should be converted to WKB again
+        final byte[] ewkbBytes3 = HexConverter.convertFromHex(POINT_GEO_EWKB_HEX);
+        final Struct payload3 = new Struct(RECORD_SCHEMA);
+        payload3.put("id", (byte) 3);
+        payload3.put("geo", Geometry.createValue(Geometry.schema(), ewkbBytes3, 4326));
+        final SourceRecord record3 = new SourceRecord(
+                new HashMap<>(), new HashMap<>(), "db.server1.table1", payload3.schema(), payload3);
+
+        final SourceRecord transformed3 = transformer.apply(record3);
+        final Struct geo3 = requireStruct(transformed3.value(), "value should be a struct").getStruct("geo");
+        assertThat(HexConverter.convertToHexString(geo3.getBytes(Geometry.WKB_FIELD))).isEqualTo(POINT_GEO_WKB_HEX);
     }
 }

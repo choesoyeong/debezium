@@ -206,13 +206,13 @@ Specify a password only if the xref:{context}-property-database-ssl-keystore[`da
 [id="{context}-property-database-ssl-mode"]
 xref:{context}-property-database-ssl-mode[`database.ssl.mode`]::
 
-ifdef::MYSQL[]
-Default value::: `preferred`
-
 Description:::
 Specifies whether the connector uses an encrypted connection.
 +
 The following settings are available:
+
+ifdef::MYSQL[]
+Default value::: `preferred`
 
 `disabled`:::: Specifies the use of an unencrypted connection.
 
@@ -230,18 +230,14 @@ endif::MYSQL[]
 ifdef::MARIADB[]
 Default value::: `disable`
 
-Description:::
-Specifies whether the connector uses an encrypted connection.
-+
-The following settings are available:
+`disable`:::: Specifies the use of an unencrypted connection.
 
-`disable`:::: Do not use SSL/TLS.
+`trust`:::: The connector establishes an encrypted connection, but does not verify the server TLS certificate or hostname.
 
-`trust`:::: Only use SSL/TLS for encryption. Do not perform certificate or hostname verification.
+`verify-ca`:::: The connector behaves as when you set the `trust` option, but it also verifies the server TLS certificate against the configured Certificate Authority (CA) certificates.
+If the server TLS certificate does not match any valid CA certificates, the connector fails.
 
-`verify-ca`:::: Use SSL/TLS for encryption and perform certificates verification, but do not perform hostname verification.
-
-`verify-full`:::: Use SSL/TLS for encryption, certificate verification, and hostname verification. This is the standard TLS behavior.
+`verify-full`:::: The connector behaves as when you set the `verify-ca` option, but it also verifies that the server certificate matches the host of the remote connection.
 endif::MARIADB[]
 
 [id="{context}-property-database-ssl-truststore"]
@@ -353,6 +349,14 @@ The connector then stops.
 Instead, it logs the problematic event and its position, and then skips the event.
 
 `ignore`:::: The connector ignores the problematic event, and does not generate a log entry.
++
+The connector also applies this setting to `DATE` and `DATETIME` values that are not valid dates, such as `2020-02-31` stored with the `ALLOW_INVALID_DATES` SQL mode, in both snapshots and streaming.
+With `fail`, the connector stops.
+With `warn` or `ignore`, the connector emits such a value as the epoch, `1970-01-01`.
+To capture such values as they are stored, set xref:{context}-property-time-precision-mode[`time.precision.mode`] to `structured`.
+ifdef::MYSQL[]
+When xref:{context}-property-snapshot-fetch-size[`snapshot.fetch.size`] is set to a positive value, the MySQL server returns such values to the snapshot as zero dates, so the connector emits them in the same way as other zero values.
+endif::MYSQL[]
 
 
 
@@ -539,6 +543,19 @@ For more information, see xref:{context}-transaction-metadata[Transaction metada
 
 
 
+[id="{context}-property-transaction-metadata-factory"]
+xref:{context}-property-transaction-metadata-factory[`transaction.metadata.factory`]::
+
+Default value::: `io.debezium.pipeline.txmetadata.DefaultTransactionMetadataFactory`
+
+Description:::
+Determines the class that the connector uses to track transaction context and build the data structures and schemas to represent transactions.
+The class must implement `io.debezium.pipeline.txmetadata.spi.TransactionMetadataFactory`.
+A custom factory can provide its own transaction context, which the connector stores in and restores from the connector offsets, so that the context can keep additional per-transaction state across connector restarts.
+For more information, see xref:{context}-transaction-metadata[Transaction metadata].
+
+
+
 ifdef::community[]
 [id="{context}-property-read-only"]
 xref:{context}-property-read-only[`read.only`]::
@@ -549,6 +566,32 @@ Description:::
 Specifies whether a connector writes watermarks to the signal data collection to track the progress of an incremental snapshot.
 Set the value to `true` to enable a connector that has a read-only connection to the database to use an incremental snapshot watermarking strategy that does not require writing to the signal data collection.
 endif::community[]
+
+[id="{context}-property-binlog-metadata-based-schema"]
+xref:{context}-property-binlog-metadata-based-schema[`binlog.metadata.based.schema`]::
+
+Default value::: `false`
+
+Description:::
+Specifies whether the connector reconstructs the table schema from the metadata that the server writes into the binlog when it runs with `binlog_row_metadata=FULL` (the `TABLE_MAP` events), instead of from a persisted schema history topic.
++
+When set to `true`, the connector rebuilds each table's schema (column names, types, character sets, `ENUM`/`SET` values, and the primary key) from the binlog itself, and it does not create or depend on a schema history topic.
+In this mode the connector does not persist schema history, so no `schema.history.internal.*` storage or connection settings are required.
+This is an opt-in mode that requires the source server to run with `binlog_row_metadata=FULL`, which is available on MySQL 8.0 and later and on MariaDB 10.5 and later.
+If the variable is not set to `FULL`, the connector fails fast at startup.
++
+Each captured table must have a primary key reported in `TABLE_MAP` metadata or a matching xref:{context}-property-message-key-columns[`message.key.columns`] mapping that selects existing columns.
+A nullable `UNIQUE` index alone is insufficient because its definition is not included in `TABLE_MAP` metadata, even with `binlog_row_metadata=FULL`.
+The connector rejects an unsupported table before emitting snapshot data or streaming rows from its reconstructed schema, including when resuming older binlog events.
+Add a primary key, configure an explicit message key, or disable this mode to capture such a table.
++
+Because the schema is read from the binlog itself, the connector correctly resumes streaming after a restart that occurs in the middle of a multi-row `INSERT` or `UPDATE` operation.
++
+This mode works with any `snapshot.mode`.
+For modes that do not snapshot data (for example `no_data`), a fresh connector records the current binlog position before it begins streaming, so it captures only changes that occur from that point forward, rather than replaying the earliest available binlog.
++
+The two modes are not fully equivalent: schema attributes that exist only in DDL statements (for example, column default values and the integer display width) are not part of the reconstructed schema.
+For the advantages and limitations of each mode, see xref:{context}-comparing-schema-history-and-binlog-metadata-modes[the comparison between the schema history and the binlog metadata mode].
 
 [id="{context}-property-signal-data-collection"]
 xref:{context}-property-signal-data-collection[`signal.data.collection`]::
@@ -562,6 +605,24 @@ Use the following format to specify the collection name:
 `_<databaseName>_._<tableName>_`
 +
 Collection names are case-sensitive.
+
+[id="{context}-property-signal-data-collection-validation-enabled"]
+xref:{context}-property-signal-data-collection-validation-enabled[`signal.data.collection.validation.enabled`]::
+
+Default value::: `false`
+
+Description:::
+Specifies whether the connector validates the configured `signal.data.collection` when the connector starts.
+When set to `true`, the connector reports a problem and fails to start if any of the following checks do not pass:
++
+--
+* The signal data collection exists.
+* The value uses the expected fully-qualified format.
+* The collection has exactly three columns after `column.include.list` or `column.exclude.list` filtering is applied.
+* When the `insert_delete` incremental snapshot watermarking strategy is used, the first column is named `id`.
+--
++
+Because enabling this option can prevent a connector from starting even if its signal table worked previously, for example, a table that has an extra column that is not excluded by filtering, review your signal table configuration before you set the value to `true`.
 
 [id="{context}-property-signal-enabled-channels"]
 xref:{context}-property-signal-enabled-channels[`signal.enabled.channels`]::
@@ -583,6 +644,17 @@ Optionally, you can also implement a {link-prefix}:{link-signalling}#debezium-si
 endif::community[]
 
 
+
+[id="{context}-property-table-filter-excluded-cache-size"]
+xref:{context}-property-table-filter-excluded-cache-size[`table.filter.excluded.cache.size`]::
+
+Default value::: `0`
+
+Description:::
+The maximum number of excluded tables whose filter decision the connector caches.
+The connector asks the table filter about every table on the server, for example during a snapshot, and by default remembers all of the answers, which takes memory in proportion to the number of excluded tables.
+Set a positive value to bound the cache: beyond it, the least recently used decisions are evicted and evaluated again when needed.
+The default value `0` does not evict anything.
 
 [id="{context}-property-skipped-operations"]
 xref:{context}-property-skipped-operations[`skipped.operations`]::
@@ -706,24 +778,55 @@ Default value::: `1`
 
 Description:::
 Specifies the number of threads that the connector uses when performing an initial snapshot.
-To enable parallel initial snapshots, set the property to a value greater than 1.
-In a parallel initial snapshot, the connector processes multiple tables concurrently.
+The value must be a positive integer greater than or equal to `1`.
+When set to a value greater than `1`, the connector performs a parallel snapshot by dividing each table into chunks based on primary key ranges and processing the chunks concurrently across all available threads.
 +
 ifdef::community[]
-NOTE: Parallel initial snapshots is an incubating feature.
+NOTE: Chunk-based parallel snapshotting is an incubating feature.
 endif::community[]
 ifdef::product[]
 [IMPORTANT]
 ====
-Parallel initial snapshots is a Developer Preview feature only.
-Developer Preview software is not supported by Red{nbsp}Hat in any way and is not functionally complete or production-ready.
-Do not use Developer Preview software for production or business-critical workloads.
-Developer Preview software provides early access to upcoming product software in advance of its possible inclusion in a Red{nbsp}Hat product offering.
-Customers can use this software to test functionality and provide feedback during the development process.
-This software is subject to change or removal at any time, and has received limited testing.
-Red{nbsp}Hat might provide ways to submit feedback on Developer Preview software without an associated SLA.
+Chunk-based parallel snapshotting is a Technology Preview feature.
+Technology Preview features are not supported with Red{nbsp}Hat production service level agreements (SLAs) and might not be functionally complete.
+Red{nbsp}Hat does not recommend using them in production.
+These features provide early access to upcoming product features, enabling customers to test functionality and provide feedback during the development process.
+For more information about the support scope of Red{nbsp}Hat Technology Preview features, see link:https://access.redhat.com/support/offerings/techpreview/[Technology Preview Features Support Scope].
+====
+endif::product[]
++
+NOTE: Tables without a primary key, and tables that use snapshot select overrides, are processed as a single chunk and fall back to single-threaded snapshotting.
 
-For more information about the support scope of Red{nbsp}Hat Developer Preview software, see link:https://access.redhat.com/support/offerings/devpreview/[Developer Preview Support Scope].
+[id="{context}-property-snapshot-max-threads-multiplier"]
+xref:{context}-property-snapshot-max-threads-multiplier[`snapshot.max.threads.multiplier`]::
+
+Default value::: `1`
+
+Description:::
+A global multiplier that controls the number of chunks created per table during a parallel snapshot.
+By default, {prodname} creates one chunk per thread.
+A higher value causes the connector to create more, smaller chunks per table when running a snapshot.
+Smaller chunks keep threads more evenly loaded.
+For example, with 4 threads and a multiplier of `2`, {prodname} creates 8 chunks instead of 4.
++
+To override the multiplier for a specific table, set `snapshot.max.threads.multiplier.<fully_qualified_table_name>` to the desired value.
++
+[TIP]
+====
+Increasing the number of threads is generally more effective for improving snapshot throughput than increasing the multiplier.
+====
++
+ifdef::community[]
+NOTE: Chunk-based parallel snapshotting is an incubating feature.
+endif::community[]
+ifdef::product[]
+[IMPORTANT]
+====
+Chunk-based parallel snapshotting is a Technology Preview feature.
+Technology Preview features are not supported with Red{nbsp}Hat production service level agreements (SLAs) and might not be functionally complete.
+Red{nbsp}Hat does not recommend using them in production.
+These features provide early access to upcoming product features, enabling customers to test functionality and provide feedback during the development process.
+For more information about the support scope of Red{nbsp}Hat Technology Preview features, see link:https://access.redhat.com/support/offerings/techpreview/[Technology Preview Features Support Scope].
 ====
 endif::product[]
 
@@ -733,25 +836,28 @@ xref:{context}-property-legacy-snapshot-max-threads[`legacy.snapshot.max.threads
 Default value::: `false`
 
 Description:::
-Specifies whether the parallel initial snapshot uses the legacy table-per-thread algorithm.
-When set to `false` (the default), the connector will chunk the contents of the source table across all parallel initial snapshot threads for maximum performance.
-When set to `true`, the connector will process each table per thread.
+The default value (`false`) enables the connector to accelerate initial snapshots by dividing tables into chunks and using separate threads to process each chunk concurrently.
++
+[NOTE]
+====
+When the legacy behavior is enabled, threads that complete their table snapshot remain idle while waiting for other threads to complete.
+In environments that enforce connection timeouts, idle connections can prevent the connector from closing connections cleanly after the snapshot finishes.
+An exception can then result, even if the snapshot captures all data successfully.
+If you experience this problem, set `snapshot.max.threads` to `1` and retry the snapshot.
+====
 +
 ifdef::community[]
-NOTE: Parallel initial snapshots is an incubating feature.
+NOTE: The legacy table-per-thread behavior is deprecated and will be removed in a future release.
+The property `internal.legacy.snapshot.max.threads` is a deprecated alias for `legacy.snapshot.max.threads` and should not be used in new configurations.
 endif::community[]
 ifdef::product[]
 [IMPORTANT]
 ====
-Parallel initial snapshots is a Developer Preview feature only.
-Developer Preview software is not supported by Red{nbsp}Hat in any way and is not functionally complete or production-ready.
-Do not use Developer Preview software for production or business-critical workloads.
-Developer Preview software provides early access to upcoming product software in advance of its possible inclusion in a Red{nbsp}Hat product offering.
-Customers can use this software to test functionality and provide feedback during the development process.
-This software is subject to change or removal at any time, and has received limited testing.
-Red{nbsp}Hat might provide ways to submit feedback on Developer Preview software without an associated SLA.
-
-For more information about the support scope of Red{nbsp}Hat Developer Preview software, see link:https://access.redhat.com/support/offerings/devpreview/[Developer Preview Support Scope].
+Chunk-based parallel snapshotting is a Technology Preview feature.
+Technology Preview features are not supported with Red{nbsp}Hat production service level agreements (SLAs) and might not be functionally complete.
+Red{nbsp}Hat does not recommend using them in production.
+These features provide early access to upcoming product features, enabling customers to test functionality and provide feedback during the development process.
+For more information about the support scope of Red{nbsp}Hat Technology Preview features, see link:https://access.redhat.com/support/offerings/techpreview/[Technology Preview Features Support Scope].
 ====
 endif::product[]
 
@@ -796,6 +902,12 @@ Do not use this mode to perform a snapshot if schema changes were committed to t
 
 * It cannot detect any topic offsets.
 * A previously recorded offset specifies a binlog position or GTID that is not available on the server.
+ifdef::MARIADB[]
++
+To find out whether the binlogs that contain the recorded GTID position were purged, the connector reads the `Gtid_list` event at the start of the oldest binlog on the server.
+This check requires the `BINLOG MONITOR` privilege, or the `REPLICATION SLAVE` privilege on MariaDB versions earlier than 10.5.
+If the connector cannot read the event, it logs a warning and does not detect purged binlogs.
+endif::MARIADB[]
 
 ifdef::community[]
 `configuration_based`:::: With this option, you control snapshot behavior through a set of connector properties that have the prefix 'snapshot.mode.configuration.based'.

@@ -80,11 +80,31 @@ public abstract class BinlogConnectorConnection extends JdbcConnection {
         return tableId.catalog() + "." + tableId.table();
     }
 
+    /**
+     * Retrieves all {@code TableId}s.
+     * <p>
+     * When {@code catalogName} is non-blank, only tables in that database are returned, using
+     * {@code SHOW FULL TABLES ... WHERE Table_Type = 'BASE TABLE'}. If that database cannot be read,
+     * for example because it does not exist or the user lacks privileges, the {@link SQLException}
+     * is propagated to the caller.
+     * <p>
+     * When {@code catalogName} is {@code null} or blank, this behaves like {@link #getAllTableIds()}:
+     * every readable database is enumerated and unreadable ones are skipped (DBZ-164).
+     *
+     * @param catalogName the database name to scope the lookup to; may be null or blank for all databases
+     * @return set of table ids; never null, possibly empty
+     * @throws SQLException if the requested database cannot be read
+     */
     @Override
     public Set<TableId> getAllTableIds(String catalogName) throws SQLException {
+        if (Strings.isNullOrBlank(catalogName)) {
+            // Preserve the historical binlog behaviour: with no scoping catalog, enumerate
+            // every readable database and skip unreadable ones (DBZ-164).
+            return getAllTableIds();
+        }
 
-        // Use the connection's getAllTableIds method which also tracks readable databases
-        return getAllTableIdsWithReadableDatabases().getTableIds();
+        // A scoped request must surface an unknown or unreadable database to the caller.
+        return readTableIds(catalogName);
     }
 
     @Override
@@ -243,6 +263,13 @@ public abstract class BinlogConnectorConnection extends JdbcConnection {
         return OptionalLong.empty();
     }
 
+    @Override
+    public OptionalLong readRowCountEstimate(TableId tableId) {
+        // Reuse the InnoDB metadata estimate ("Rows" from SHOW TABLE STATUS); best-effort and only meaningful
+        // for the whole table, so it is used by incremental snapshots only when no row filter is present.
+        return getEstimatedTableSize(tableId);
+    }
+
     /**
      * Read the charset-related system variables.
      *
@@ -342,6 +369,32 @@ public abstract class BinlogConnectorConnection extends JdbcConnection {
     }
 
     /**
+     * Determines whether the binlog carries FULL table metadata, i.e. {@code binlog_row_metadata='FULL'}.
+     * When enabled, every {@code TABLE_MAP} event includes column names, types, charsets, enum/set values
+     * and the primary key, which is required by the binlog-metadata-based schema mode.
+     *
+     * @return {@code true} if {@code binlog_row_metadata} is set to {@code FULL}, {@code false} otherwise
+     *         (including on servers that do not expose the variable, e.g. MySQL 5.7, where it defaults to MINIMAL)
+     */
+    public boolean isBinlogRowMetadataFull() {
+        try {
+            final String rowMetadata = queryAndMap("SHOW GLOBAL VARIABLES LIKE 'binlog_row_metadata'", rs -> {
+                if (rs.next()) {
+                    return rs.getString(2);
+                }
+                // The variable was introduced in MySQL 8.0 with a default of 'MINIMAL'.
+                // On servers that do not expose it (e.g. MySQL 5.7) FULL metadata is not available.
+                return "MINIMAL";
+            });
+            LOGGER.debug("binlog_row_metadata={}", rowMetadata);
+            return "FULL".equalsIgnoreCase(rowMetadata);
+        }
+        catch (SQLException e) {
+            throw new DebeziumException("Unexpected error while connecting to the database and looking at BINLOG_ROW_METADATA mode: ", e);
+        }
+    }
+
+    /**
      * Determine whether the database server has the row-level binlog enabled.
      *
      * @return {@code true} if the server's {@code binlog_format} is set to {@code ROW}, {@code false} otherwise
@@ -419,7 +472,9 @@ public abstract class BinlogConnectorConnection extends JdbcConnection {
 
     /**
      * Retrieves all {@code TableId}s in all available databases.
-     * This method uses MySQL/MariaDB specific "SHOW FULL TABLES" queries
+     * This method uses MySQL/MariaDB specific "SHOW FULL TABLES" queries.
+     * <p>
+     * This is equivalent to calling {@link #getAllTableIds(String)} with a {@code null} or blank catalog.
      *
      * @return set of all table ids for existing table objects
      * @throws SQLException if a database exception occurred
@@ -458,12 +513,7 @@ public abstract class BinlogConnectorConnection extends JdbcConnection {
             try {
                 // MySQL sometimes considers some local files as databases (see DBZ-164),
                 // so we will simply try each one and ignore the problematic ones
-                query("SHOW FULL TABLES IN " + quoteIdentifier(dbName) + " where Table_Type = 'BASE TABLE'", rs -> {
-                    while (rs.next()) {
-                        TableId id = new TableId(dbName, null, rs.getString(1));
-                        tableIds.add(id);
-                    }
-                });
+                tableIds.addAll(readTableIds(dbName));
                 readableDatabaseNames.add(dbName);
             }
             catch (SQLException e) {
@@ -473,6 +523,26 @@ public abstract class BinlogConnectorConnection extends JdbcConnection {
         }
 
         return new TablesWithReadableDatabases(tableIds, readableDatabaseNames);
+    }
+
+    /**
+     * Reads the base tables of one database using the MySQL/MariaDB specific {@code SHOW FULL TABLES} query.
+     * <p>
+     * Unlike the all-databases path, this does not swallow {@link SQLException}: a caller that asked for a
+     * specific database should learn that it cannot be read.
+     *
+     * @param databaseName the database to read; should not be null
+     * @return set of table ids in the database; never null, possibly empty
+     * @throws SQLException if the database cannot be read
+     */
+    private Set<TableId> readTableIds(String databaseName) throws SQLException {
+        final Set<TableId> tableIds = new HashSet<>();
+        query("SHOW FULL TABLES IN " + quoteIdentifier(databaseName) + " where Table_Type = 'BASE TABLE'", rs -> {
+            while (rs.next()) {
+                tableIds.add(new TableId(databaseName, null, rs.getString(1)));
+            }
+        });
+        return tableIds;
     }
 
     /**

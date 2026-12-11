@@ -63,6 +63,7 @@ The {prodname} JDBC connector provides the following features:
 * xref:jdbc-quoting-case-sensitivity[JDBC quoting and case-sensitivity]
 * xref:jdbc-connection-idle-timeouts[Connection idle timeouts]
 ifdef::community[]
+* xref:jdbc-sink-batching-and-buffering[Batching and buffering]
 * xref:jdbc-singlestore-targets[SingleStore sink targets]
 * xref:jdbc-starrocks-targets[StarRocks sink targets]
 * xref:jdbc-cockroachdb-targets[CockroachDB sink targets]
@@ -124,6 +125,18 @@ In addition, the payload of the source message must be a `Struct` that has eithe
 
 If the structure of the events in the Kafka topic do not adhere to these rules, you must implement a custom single message transformation to convert the structure of the source events into a usable format.
 
+When an event field is a Kafka Connect `STRUCT` for which no dedicated column type is registered, the connector serializes the structure to JSON and stores it in a JSON-capable column:
+
+* **Native JSON dialects** (MySQL, PostgreSQL, SingleStore, StarRocks, CockroachDB): Written directly to native `JSON` or `jsonb` columns.
+* **Oracle**: The connector selects the column type based on the target database version. Oracle 21c and later use native `JSON` columns; earlier versions use `CLOB` columns to store JSON text.
+* **Other dialects** (Db2, SQL Server): Stored as JSON text in a large character column, such as `CLOB` or `LONGTEXT`.
+
+[NOTE]
+====
+Large character types such as `CLOB` and `LONGTEXT` are typically stored out-of-row, which can reduce write performance.
+If you can guarantee that the serialized `STRUCT` value does not exceed a fixed length, you can improve write performance by pre-creating the target column ahead of time as an in-row bounded type, such as `VARCHAR(n)`.
+====
+
 // Type: concept
 // Title: Description of how the {prodname} JDBC connector handles primary keys in source events
 // ModuleID: debezium-jdbc-connector-description-of-how-the-connector-handles-primary-keys-in-source-events
@@ -134,6 +147,7 @@ By default, the {prodname} JDBC sink connector does not transform any of the fie
 Unfortunately, the lack of a stable primary key can complicate event processing, depending on your business requirements, or when the sink connector uses upsert semantics.
 To define a consistent primary key, you can configure the connector to use one of the primary key modes described in the following table:
 
+[cols="25%a,75%a",options="header"]
 |===
 |Mode|Description
 
@@ -143,9 +157,9 @@ To define a consistent primary key, you can configure the connector to use one o
 |`kafka`
 a|The primary key consists of the following three columns:
 
-* `__connect_topic`
-* `__connect_partition`
-* `__connect_offset`
+* `+__connect_topic+`
+* `+__connect_partition+`
+* `+__connect_offset+`
 
 The values for these columns are sourced from the coordinates of the Kafka event.
 
@@ -165,26 +179,36 @@ To use a subset of fields in the primary key, set the xref:jdbc-property-primary
 |`record_header`
 a|The primary key is composed of the Kafka event's headers.
 
-Kafka event's headers contains could contain multiple header that each one could be `Struct` or primitives data types,
-the connectors makes a  `Struct` of these headers. Hence, all fields in this `Struct` become columns of the primary key.
-To use a subset of fields in the primary key, set the xref:jdbc-property-primary-key-fields[`primary.key.fields`] property to specify a comma-separated list of fields in the value from which you want to derive the primary key columns.
+When `primary.key.mode` is set to `record_header`, the connector derives the primary key from the Kafka record headers.
+The connector creates a `Struct` from all headers present in the Kafka record, using each header's key as the field name and the corresponding header value as the field value.
+Each header is included as a primary key column.
+
+[WARNING]
+====
+Avoid using nested `Struct` values in record headers when `primary.key.mode` is set to `record_header`.
+The way that the connector converts nested `Struct` types varies and depends on both the `header.converter` setting at the source and on the database dialect of the sink database.
+The `SimpleHeaderConverter` converts nested header values to `MAP` types, while the `JsonConverter` maps them to `Struct` types.
+In either case, the resulting JSON, JSONB, HSTORE, or VARCHAR column types might not be valid primary keys in the target database.
+If the target database does not permit the converted type in primary key columns, the sink operation can fail.
+This limitation is tracked in https://github.com/debezium/dbz/issues/2796[dbz#2796].
+====
 
 |===
 
 [IMPORTANT]
 ====
-Some database dialects might throw an exception if you set the `primary.key.mode` to `kafka` and set `schema.evolution` to `basic`.
+Some database dialects might throw an exception if you set the `primary.key.mode` to `kafka` and set xref:jdbc-property-schema-evolution[`schema.evolution`] to `basic`.
 This exception occurs when a dialect maps a `STRING` data type mapping to a variable length string data type such as `TEXT` or `CLOB`, and the dialect does not allow primary key columns to have unbounded lengths.
 To avoid this problem, apply the following settings in your environment:
 
-* Do not set `schema.evolution` to `basic`.
+* Set `schema.evolution` to a value other than `basic`.
 * Create the database table and primary key mappings in advance.
 ====
 
 [IMPORTANT]
 ====
-If a column maps to a data type that isn't permitted as a primary key for your target database, an explicit list of columns will be necessary in `primary.key.fields` excluding such columns.
-Consult your specific database vendor's documentation for what data types are and are not permissible.
+If a column maps to a data type that the target database does not permit, explicitly specify the permissible columns in the `primary.key.fields` list.
+Consult the documentation for your database vendor to determine the permissible data types.
 ====
 
 // Type: procedure
@@ -218,6 +242,7 @@ If the specified primary key value doesn't exist, an `insert` adds a new row.
 Each database dialect handles idempotent writes differently, because there is no SQL standard for _upsert_ operations.
 The following table shows, for each database dialect that {prodname} supports, the upsert DML syntax and the constraints that trigger an update action during an upsert operation.
 
+[cols="25%a,40%a,35%a",options="header"]
 |===
 |Dialect |Upsert Syntax |Constraint that triggers the update action
 
@@ -284,7 +309,7 @@ If a uniqueness rule is required, enforce the rule in the source database, and o
 If dependent records are routed to different partitions, the sink connector might apply records out of source order, which can lead to inconsistent results.
 The following table shows how different database dialects handle conflicts involving secondary unique constraints:
 
-.Dialect-specific behavior when secondary unique constraint conflicts occur
+[cols="50%a,50%a",options="header"]
 |===
 |Dialect |Behavior
 
@@ -308,7 +333,18 @@ Reduction buffering disabled::
 Retain the default value (`false`) of the xref:jdbc-property-use-reduction-buffer[`use.reduction.buffer`] property.
 Reduction by primary key can remove intermediate row states that are required to satisfy secondary unique constraints.
 
-Batch size set to `1`::
+ifdef::community[]
+Disable deduplication buffer::
+Disable deduplication buffer by setting xref:jdbc-property-buffer-mode[`buffer.mode`] to `passthrough`.
+Deduplication by primary key can remove intermediate row states that are required to satisfy secondary unique constraints.
+
+[NOTE]
+====
+Deduplication buffer was introduced with the sink framework (as the default) in {prodname} version 3.8.0.Alpha1 and newer versions, or when enabling the sink framework mode (`internal.enable.sces=true`) in older versions of {prodname}.
+====
+endif::community[]
+
+Batch size set to `1` (does not apply to all dialects)::
 Set the value of the xref:jdbc-property-batch-size[`batch.size`] property to `1` if any batches might contain multiple events for a primary key that is not defined in the destination table.
 +
 Some dialects and driver configurations process a batch in a single pass, rather than validating each row against the effects of the preceding rows in the same batch.
@@ -325,6 +361,7 @@ In each of these cases, the batch fails.
 The `schema.evolution` property controls whether the connector automatically creates or alters destination tables when event schemas change.
 The following table describes the available modes, from no evolution (`none`) through startup validation (`validate-only`) to automatic table creation and column addition (`basic`).
 
+[cols="25%a,75%a",options="header"]
 |===
 |Mode |Description
 
@@ -359,6 +396,9 @@ If schema evolution is enabled, the connector prepares and executes a `CREATE TA
 When the {prodname} JDBC connector receives an event from a topic, if the schema structure of the record differs from the schema structure of the destination table, the connector uses either the event's key or its schema structure  to identify which columns are new, and must be added to the database table.
 If schema evolution is enabled, the connector prepares and executes an `ALTER TABLE` SQL statement before it applies the DML event to the destination table.
 Because changing column data types, dropping columns, and adjusting primary keys can be considered dangerous operations, the connector is prohibited from performing these operations.
+
+When several tasks write to the same destination table, more than one task might try to create or alter the table at the same time.
+If the database aborts a task's table metadata read or DDL statement because of a lock conflict, such as a deadlock with another task's `ALTER TABLE` statement, the connector rechecks the table and retries according to the xref:jdbc-property-flush-max-retries[`flush.max.retries`] and xref:jdbc-property-flush-retry-delay-ms[`flush.retry.delay.ms`] settings.
 
 The schema of each field determines whether a column is `NULL` or `NOT NULL`.
 The schema also defines the default values for each column.
@@ -437,6 +477,38 @@ In the preceding example, the setting of the hibernate.agroal.idleValidation pro
 After you apply the configuration, the connection pool begins to assess unused connections every five minutes.
 
 ifdef::community[]
+// Type: concept
+// Title: Batching and buffering
+// ModuleID: debezium-jdbc-connector-batching-and-buffering
+[[jdbc-sink-batching-and-buffering]]
+=== Batching and buffering
+
+Starting with {prodname} version 3.8.0.Alpha1, the JDBC sink connector uses a shared sink connector framework that introduces a buffer and batch processing layer.
+The connector buffers incoming records and groups them into batches before writing them to the destination database.
+The xref:jdbc-property-batch-size[`batch.size`] property controls the maximum number of records per batch.
+
+The way records are buffered depends on two factors: whether the connector is configured with a primary key (xref:jdbc-property-primary-key-mode[`primary.key.mode`] is not `none`) and the xref:jdbc-property-buffer-mode[`buffer.mode`] setting.
+
+When a primary key is configured (keyed mode), the connector tracks records by their key within the buffer.
+In `deduplication` mode (the default), if multiple records share the same key within a batch window, the connector keeps only the most recent record for each key (last-write-wins).
+This reduces the number of SQL statements and avoids redundant writes when a row is updated multiple times in rapid succession.
+In `passthrough` mode, the connector preserves all records.
+When a duplicate key is encountered, the connector flushes the current buffer contents into a completed batch before adding the new record, ensuring that each individual batch contains no duplicate keys while still processing every event in `passthrough` mode.
+
+When no primary key is configured (keyless mode), each record receives a unique internal sequence number regardless of the batch mode setting.
+Because no two records share a key, no deduplication or batch splitting occurs, and both modes behave identically.
+Records with a `null` key value are treated as keyless.
+
+Truncate events receive special handling in both modes.
+In `deduplication` mode, a truncate event removes all pending records for the affected table from the buffer before the truncate is enqueued, because the downstream truncate will clear the table anyway.
+In `passthrough` mode, all pending records are flushed into completed batches before the truncate is enqueued, ensuring that pre-truncate data is written to the destination before the table is cleared.
+
+[NOTE]
+====
+This functionality is part of the sink connector framework introduced in {prodname} version 3.8.0.Alpha1.
+====
+
+
 [[jdbc-singlestore-targets]]
 === SingleStore sink targets
 
@@ -450,10 +522,22 @@ If xref:jdbc-property-schema-evolution[`schema.evolution`] is set to `basic`, th
 Automatic table creation does not expose SingleStore-specific shard key, sort key, or other table option settings.
 If the target table requires explicit shard keys, sort keys, or other SingleStore table options, create the destination table in SingleStore before the connector writes to it.
 
-For SingleStore targets, {prodname} maps {prodname} `io.debezium.data.Json` logical values and Kafka Connect `ARRAY` and `MAP` schema values to the SingleStore `JSON` column type.
+For SingleStore targets, {prodname} maps {prodname} `io.debezium.data.Json` logical values and Kafka Connect `ARRAY`, `MAP`, and `STRUCT` schema values to the SingleStore `JSON` column type.
 The connector maps {prodname} `io.debezium.data.geometry.Geometry` and `io.debezium.data.geometry.Geography` logical values to the SingleStore `GEOGRAPHY` column type, and `io.debezium.data.geometry.Point` logical values to the SingleStore `GEOGRAPHYPOINT` column type.
 SingleStore supports a subset of WKT geospatial values.
 The connector writes `POINT`, `LINESTRING`, and `POLYGON` WKB values to SingleStore as WKT strings.
+SingleStore supports multiple polygon regions and interior holes within a single `POLYGON` value.
+The connector uses this capability to write `MULTIPOLYGON` WKB values as SingleStore `POLYGON` WKT strings containing all exterior and interior rings.
+
+On insertion, SingleStore `GEOGRAPHY` discards coordinate digits beyond eight decimal places without rounding, then rejects invalid polygons.
+This can make nearby vertices coincide.
+By default, the connector does not change polygon coordinates before insertion.
+Set `dialect.singlestore.geometry.repair.enabled=true` to have the connector round `POLYGON` and `MULTIPOLYGON` coordinates to eight decimal places (half-up) before insertion and use JTS GeometryFixer if the rounded geometry is invalid.
+The connector also rounds coordinates created by repair and rejects results with no polygonal area or that remain invalid.
+
+Repair can split or merge polygon regions, remove collapsed holes or polygon components, and change the area.
+JTS checks planar validity; SingleStore separately checks spherical validity on insertion.
+For more information about the `GEOGRAPHY` type, see the link:https://docs.singlestore.com/db/v9.0/reference/sql-reference/data-types/geospatial-types/[SingleStore geospatial types documentation^].
 
 [[jdbc-starrocks-targets]]
 === StarRocks sink targets
@@ -493,14 +577,20 @@ StarRocks `VARCHAR` lengths are byte lengths rather than character lengths, so t
 `DECIMAL` columns support a maximum precision of 38; the connector caps larger propagated precisions at 38, and values that exceed the capped precision fail on write.
 When column type propagation is enabled, `BIGINT UNSIGNED` source columns map to `LARGEINT` columns, preserving the full unsigned 64-bit range.
 
-{prodname} `io.debezium.data.Json` logical values and Kafka Connect `MAP` schema values map to the StarRocks `JSON` column type, `ENUM` and `SET` values map to `STRING` columns, and `YEAR` values map to `INT` columns.
-The StarRocks dialect does not support geospatial or vector logical types, and Kafka Connect `ARRAY` and `STRUCT` schema types are not mapped to the StarRocks `ARRAY` and `STRUCT` column types.
+{prodname} `io.debezium.data.Json` logical values and Kafka Connect `MAP` and `STRUCT` schema values map to the StarRocks `JSON` column type, `ENUM` and `SET` values map to `STRING` columns, and `YEAR` values map to `INT` columns.
+The StarRocks dialect does not map geospatial or vector logical types to native StarRocks column types.
+Because geospatial values are struct-based, they are serialized to `JSON` like other `STRUCT` values rather than being rejected.
+
+The Kafka Connect `ARRAY` schema type is not mapped to the StarRocks `ARRAY` column type, and `STRUCT` values are stored as `JSON` rather than as the native StarRocks `STRUCT` column type.
 
 [[jdbc-cockroachdb-targets]]
 === CockroachDB sink targets
 
 To enable the JDBC connector to write to CockroachDB, you must specify a PostgreSQL JDBC URL in the connector's xref:jdbc-property-connection-url[`connection.url`] property, for example, `jdbc:postgresql://<_host_>:26257/<_database_>`.
 Because CockroachDB supports the PostgreSQL communication protocol, it works with the PostgreSQL JDBC driver that is included in the {prodname} JDBC connector archive.
+The driver uses the `OPERATOR(pg_catalog.~~)` operator when it looks up a target table by name.
+CockroachDB accepts the operator in the following patch releases and in later patch releases of the same version: v24.3.38, v25.2.30, v25.4.22, v26.2.13, v26.3.7, and v26.4.2.
+If CockroachDB runs a release that does not accept the operator, the connector fails with the error `at or near "~": syntax error` when it looks up a target table.
 
 As a sink target, CockroachDB supports idempotent writes through the same xref:jdbc-property-insert-mode[`insert.mode=upsert`] setting that the connector uses for other databases.
 For CockroachDB, the connector generates `INSERT ... ON CONFLICT ... DO UPDATE SET ...` statements.
@@ -512,7 +602,7 @@ Setting `flush.max.retries` to `0` disables the retries so that a conflicting fl
 
 For CockroachDB targets, {prodname} uses PostgreSQL-compatible mappings for most data types, with the following exceptions:
 
-* `io.debezium.data.Json` logical values and Kafka Connect `MAP` schema values are written to the CockroachDB `jsonb` column type.
+* `io.debezium.data.Json` logical values and Kafka Connect `MAP` and `STRUCT` schema values are written to the CockroachDB `jsonb` column type.
 * `io.debezium.data.Xml` logical values and propagated range, `macaddr`, and `cidr` column types are written as `text`, because CockroachDB does not provide those types.
 * Propagated `money` column types are written as `decimal(19,2)` types.
 * `io.debezium.data.geometry.Geometry`, `io.debezium.data.geometry.Geography`, and `io.debezium.data.geometry.Point` logical values are written to the built-in CockroachDB `geometry` and `geography` types; no PostGIS extension schema is required.
@@ -520,13 +610,12 @@ For CockroachDB targets, {prodname} uses PostgreSQL-compatible mappings for most
 * `io.debezium.data.SparseDoubleVector` is not supported.
 endif::community[]
 
-
 [[jdbc-error-handling-and-dead-letter-queues]]
 === Error handling and dead letter queues
 
 When the connector fails to write a record to the target database for a reason that is not transient, for example, because the record violates a constraint, by default the failure stops the connector task.
 
-When the shared change event sink framework is enabled (`internal.enable.sces` is set to `true`), the connector can instead route the failing records to the errant record reporter that the Kafka Connect runtime provides (link:https://cwiki.apache.org/confluence/display/KAFKA/KIP-610%3A+Error+Reporting+in+Sink+Connectors[KIP-610]).
+Starting with {prodname} 3.8.0.Alpha1 where the sink framework is enabled by default, or in {prodname} versions prior 3.8.0.Alpha1 when the shared change event sink framework is enabled (`internal.enable.sces` is set to `true`), the connector can route the failing records to the ErrantRecordReporter that the Kafka Connect runtime provides (see link:https://cwiki.apache.org/confluence/display/KAFKA/KIP-610%3A+Error+Reporting+in+Sink+Connectors[KIP-610]).
 When a batch fails with a non-transient error, the connector retries the records in the batch one at a time to isolate the failing records, routes only those records to the reporter, and continues to process the remaining records.
 Transient failures, such as failures that result from communication problems with the database, are not routed to the reporter; the connector retries them, based on the values of the xref:jdbc-property-flush-max-retries[`flush.max.retries`] and xref:jdbc-property-flush-retry-delay-ms[`flush.retry.delay.ms`] properties.
 
@@ -555,6 +644,7 @@ Because the connector provides at-least-once delivery, records that were already
 In `insert` mode, redelivered records fail with constraint violations, and the connector routes them to the dead letter queue.
 To avoid this, prefer the idempotent `upsert` mode when you enable a dead letter queue.
 ====
+
 
 [[jdbc-changing-how-table-names-are-resolved]]
 === Changing how table names are resolved
@@ -587,6 +677,7 @@ The passthrough naming strategy applies the following simplified rules:
 If neither of these solutions provide the behavior needed, you can also implement your own `io.debezium.sink.naming.CollectionNamingStrategy`.
 The custom implementation should be placed alongside the {prodname} JDBC sink connector files.
 Be sure to set the xref:jdbc-property-collection-naming-strategy[`collection.naming.strategy`] to the fully qualified class name of the custom implementation.
+
 
 // Type: assembly
 // ModuleID: debezium-jdbc-connector-how-the-connector-maps-data-types
@@ -655,7 +746,7 @@ The actual final column type varies with for each database type.
 
 The following table maps each Kafka Connect primitive type to its corresponding JDBC SQL type, which the {prodname} JDBC sink connector uses when creating or altering columns in the destination database.
 
-.Mappings between Kafka Connect primitive data types and column data types
+[cols="50%a,50%a",options="header"]
 |===
 |Primitive Type |JDBC SQL Type
 
@@ -704,7 +795,7 @@ As a workaround, if you need a BOOLEAN data type for an Oracle 23 sink, add the 
 
 The following table maps each Kafka Connect logical type to its corresponding JDBC SQL type, which the {prodname} JDBC sink connector uses when writing structured data such as dates, times, and decimals to the destination database.
 
-.Mappings between Kafka Connect logical data types and column data types
+[cols="50%a,50%a",options="header"]
 |===
 |Logical Type |JDBC SQL Type
 
@@ -729,7 +820,7 @@ The following table maps each Kafka Connect logical type to its corresponding JD
 
 The following table maps {prodname} logical types to their corresponding JDBC SQL types, which the connector uses when writing {prodname} change event fields — such as timestamps, durations, and variable-scale decimals — to the destination database.
 
-.Mappings between {prodname} logical types and column data types
+[cols="50%a,50%a",options="header"]
 |===
 |Logical Type |JDBC SQL Type
 
@@ -942,17 +1033,18 @@ ifdef::community[]
 For SingleStore targets, {prodname} uses MySQL/MariaDB-compatible mappings for most dialect-specific logical types.
 SingleStore maps {prodname} `io.debezium.data.Json` logical values to `json`.
 
-Kafka Connect `MAP` schema values are also written to SingleStore `json` columns.
+Kafka Connect `MAP` and `STRUCT` schema values are also written to SingleStore `json` columns.
 {prodname} `io.debezium.data.geometry.Geometry` and `io.debezium.data.geometry.Geography` logical values are written to SingleStore `geography` columns, and `io.debezium.data.geometry.Point` logical values are written to SingleStore `geographypoint` columns.
 
 When you configure the JDBC connector to use CockroachDB as a sink target, {prodname} uses the PostgreSQL-compatible mappings for most dialect-specific logical types.
 For example, the connector uses the following mappings:
 
-* `io.debezium.data.Json` logical values and Kafka Connect `MAP` schema values are written to CockroachDB `jsonb` columns.
+* `io.debezium.data.Json` logical values and Kafka Connect `MAP` and `STRUCT` schema values are written to CockroachDB `jsonb` columns.
 * `io.debezium.data.Xml` logical values are written to `text` columns because CockroachDB has no XML type.
 * Geometry, geography, and point values are written to the built-in CockroachDB `geometry` and `geography` types without a PostGIS extension schema.
 * `io.debezium.data.FloatVector` logical values are written to `vector` columns; sparse double vectors are not supported.
-The SingleStore dialect writes supported `POINT`, `LINESTRING`, and `POLYGON` WKB values as WKT strings.
+The SingleStore dialect writes `POINT`, `LINESTRING`, and `POLYGON` WKB values as WKT strings.
+It also writes `MULTIPOLYGON` WKB values as SingleStore `POLYGON` WKT strings, using SingleStore's support for multiple polygon regions and interior holes in a single `POLYGON` value.
 
 For StarRocks targets, see xref:jdbc-starrocks-targets[] for the dialect-specific type mappings, including the string-based representation that the dialect uses for time types.
 endif::community[]
@@ -993,7 +1085,9 @@ ifdef::community[]
 For SingleStore, `FloatVector` maps to `vector(n, F32)` and `DoubleVector` maps to `vector(n, F64)`.
 If the source column length is unavailable, the connector uses default dimensions of `2048` for `FloatVector` and `16383` for `DoubleVector`.
 
-.Mappings between {prodname} Vector Types and Column Data Types
+The following table maps {prodname} logical vector types to their corresponding column data types for each supported sink database.
+
+[cols="30%a,12%a,12%a,12%a,12%a,12%a,10%a",options="header"]
 |===
 |Logical Type |Db2 |MySQL |PostgreSQL |Oracle |SQL Server |SingleStore
 
@@ -1026,7 +1120,9 @@ If the source column length is unavailable, the connector uses default dimension
 endif::community[]
 
 ifdef::product[]
-.Mappings between {prodname} Vector Types and Column Data Types
+The following table maps {prodname} logical vector types to their corresponding column data types for each supported sink database.
+
+[cols="30%a,14%a,14%a,14%a,14%a,14%a",options="header"]
 |===
 |Logical Type |Db2 |MySQL |PostgreSQL |Oracle |SQL Server
 
@@ -1151,7 +1247,7 @@ CollectionNameTransformation::
 The `CollectionNameTransformation` provides a way to change the case of the topic names before the event is consumed.
 This transformation has the following configuration properties:
 +
-[cols="30%a,25%a,45%a"]
+[cols="30%a,25%a,45%a",options="header"]
 |===
 |Property |Default |Description
 
@@ -1192,7 +1288,7 @@ When the event is not a {prodname} source connector event, all top-level field n
 +
 This transformation has the following configuration properties:
 +
-[cols="30%a,25%a,45%a"]
+[cols="30%a,25%a,45%a",options="header"]
 |===
 |Property |Default |Description
 
@@ -1323,13 +1419,12 @@ For more information about ImageStreams, see link:{LinkCreatingManagingOpenShift
 2. Create a {prodname} `KafkaConnect` custom resource (CR) for the connector, or modify an existing one.
 +
 For example, create a `KafkaConnect` CR with the name `dbz-jdbc-connect.yaml` that specifies the `annotations` and `image` properties, as shown in the following excerpt.
-In the example that follows, the custom resource is configured to download the following artifacts:
+In the example that follows, the Kafka Connect custom resource is configured to download the following artifacts:
 +
 * The {prodname} {connector-name} connector archive.
 * A JDBC driver that is required to connect to an Oracle or Db2 sink database.
 You can omit this entry for other sink destinations.
 +
-.A `dbz-jdbc-connect.yaml` file that defines a `KafkaConnect` custom resource that includes a {prodname} connector
 [source,yaml,subs="+attributes"]
 ----
 apiVersion: {KafkaConnectApiVersion}
@@ -1357,7 +1452,7 @@ spec:
 ----
 +
 The following list describes select fields in the preceding `KafkaConnect` custom resource example:
-
++
 `metadata.annotations` (`strimzi.io/use-connector-resources`)::
 Sets the `strimzi.io/use-connector-resources` annotation to `true` to enable the Cluster Operator to use `KafkaConnector` resources to configure connectors in this Kafka Connect cluster.
 
@@ -1372,9 +1467,6 @@ Specifies the name and image name for the image output.
 Valid values are `docker` to push into a container registry such as Quay, or `imagestream` to push the image to an internal OpenShift ImageStream.
 To use an ImageStream, an ImageStream resource must be deployed to the cluster.
 For more information about specifying the `build.output` in the KafkaConnect configuration, see the link:{LinkStreamsAPIReference}#type-Build-reference[Build schema reference] in the {NameStreamsAPIReference}.
-
-//     Future changes to the Streams content or structure could break this link in future releases.
-//     Consider removing it.
 
 `spec.plugins`::
 Lists all of the connectors that you want to include in the Kafka Connect image.
@@ -1396,11 +1488,9 @@ The OpenShift cluster must have access to the specified server.
 `artifacts.url` (JDBC driver)::
 (For Db2 or Oracle sinks only) Specifies the location of the {connector-name} JDBC driver in Maven Central.
 The drivers that are required for {prodname} to connect to these databases are not included in the {prodname} connector archives.
-
++
 The example provides the Maven URL for the Oracle Database JDBC driver.
 The Db2 JDBC driver is available at the following Maven location: `https://repo1.maven.org/maven2/com/ibm/db2/jcc/{db2-version}/jcc-{db2-version}.jar`
-
-|===
 
 3. Apply the `KafkaConnect` build specification to the OpenShift cluster by entering the following command:
 +
@@ -1418,7 +1508,6 @@ The connector artifacts that you listed in the configuration are available in th
 +
 For example, create the following `KafkaConnector` CR, and save it as `orders-to-postgresql-jdbc-connector.yaml`
 +
-.`orders-to-postgresql-jdbc-connector.yaml` file that defines the `KafkaConnector` custom resource for a {prodname} connector
 [source,yaml,subs="+attributes"]
 ----
 apiVersion: kafka.strimzi.io/v1beta2
@@ -1442,7 +1531,7 @@ spec:
 ----
 +
 The following list describes select fields in the preceding `KafkaConnector` configuration example:
-
++
 `metadata.name`::
 The name of the Kafka connector instance that {StreamsName} creates in Kafka Connect.
 
@@ -1602,7 +1691,7 @@ For non-delete records, the connector increments the insert, update, or upsert m
 
 The connector registers the following MBean while the task is running:
 
-`debezium.jdbc:type=connector-metrics,context=sink,server=__<connector_name>__,task=__<task_id>__`
+`debezium.jdbc:type=connector-metrics,context=sink,server=+__<connector_name>__+,task=+__<task_id>__+`
 
 The following table describes the available metrics.
 
@@ -1675,7 +1764,7 @@ Information about the properties is organized as follows:
 
 The following table describes the Kafka consumer properties that control how the {prodname} JDBC sink connector identifies itself to Kafka Connect and specifies the topics it consumes.
 
-[cols="30%a,25%a,45%a"]
+[cols="30%a,25%a,45%a",options="header"]
 |===
 |Property |Default |Description
 
@@ -1722,7 +1811,7 @@ Do not use this property in combination with the xref:jdbc-property-connection-t
 
 The following table describes the properties that control how the {prodname} JDBC sink connector connects to and authenticates with the destination database, including connection pool settings.
 
-[cols="30%a,25%a,45%a"]
+[cols="30%a,25%a,45%a",options="header"]
 |===
 |Property |Default |Description
 
@@ -1776,7 +1865,7 @@ Use with caution where strong data consistency is required.
 
 The following table describes the runtime properties that control how the {prodname} JDBC sink connector processes events and writes data to the destination database, including insert mode, primary key resolution, schema evolution, and batching behavior.
 
-[cols="30%a,25%a,45%a"]
+[cols="30%a,25%a,45%a",options="header"]
 |===
 |Property |Default |Description
 
@@ -1827,15 +1916,17 @@ When idempotent writes are required, the connector should be configured to use t
 `kafka`:: Specifies that the connector uses Kafka coordinates as the primary key columns.
 The key coordinates are defined from the topic name, partition, and offset of the event, and are mapped to columns with the following names:
 
-* `__connect_topic`
-* `__connect_partition`
-* `__connect_offset`
+* `+__connect_topic+`
+* `+__connect_partition+`
+* `+__connect_offset+`
 
 `record_key`:: Specifies that the primary key columns are sourced from the event's record key.
 If the record key is a primitive type, the xref:jdbc-property-primary-key-fields[`primary.key.fields`] property is required to specify the name of the primary key column.
 If the record key is a struct type, the xref:jdbc-property-primary-key-fields[`primary.key.fields`] property is optional, and can be used to specify a subset of columns from the event's key as the table's primary key.
 `record_value`:: Specifies that the primary key columns is sourced from the event's value.
 You can set the xref:jdbc-property-primary-key-fields[`primary.key.fields`] property to define the primary key as a subset of fields from the event's value; otherwise all fields are used by default.
+`record_header`:: Specifies that the primary key columns are sourced from the event's headers.
+You can set the xref:jdbc-property-primary-key-fields[`primary.key.fields`] property to define the primary key as a subset of the event's headers; otherwise all headers are used by default.
 
 |[[jdbc-property-primary-key-fields]]<<jdbc-property-primary-key-fields, `+primary.key.fields+`>>
 |No default
@@ -1843,8 +1934,8 @@ You can set the xref:jdbc-property-primary-key-fields[`primary.key.fields`] prop
 
 When xref:jdbc-property-primary-key-mode[`primary.key.mode`] is set to `record_key` and the event's key is a primitive type, it is expected that this property specifies the column name to be used for the key.
 
-When the xref:jdbc-property-primary-key-mode[`primary.key.mode`] is set to `record_key` with a non-primitive key, or `record_value`, it is expected that this property specifies a comma-separated list of field names from either the key or value.
-If the xref:jdbc-property-primary-key-mode[`primary.key.mode`] is set to `record_key` with a non-primitive key, or `record_value`, and this property is not specified, the connector derives the primary key from all fields of either the record key or record value, depending on the specified mode.
+When the xref:jdbc-property-primary-key-mode[`primary.key.mode`] is set to `record_key` with a non-primitive key, `record_value`, or `record_header`, it is expected that this property specifies a comma-separated list of field names from the key, value, or headers.
+If the xref:jdbc-property-primary-key-mode[`primary.key.mode`] is set to `record_key` with a non-primitive key, `record_value`, or `record_header`, and this property is not specified, the connector derives the primary key from all fields of the record key, record value, or record headers, depending on the specified mode.
 
 |[[jdbc-property-quote-identifiers]]<<jdbc-property-quote-identifiers, `+quote.identifiers+`>>
 |`false`
@@ -1884,12 +1975,43 @@ The default is `public`; however, if the PostGIS extension was installed in anot
 
 |[[jdbc-property-dialect-postgres-unnest-insert-enabled]]<<jdbc-property-dialect-postgres-unnest-insert-enabled, `+dialect.postgres.unnest.insert.enabled+`>>
 |`false`
-|Specifies whether to enable `UNNEST`-based batch inserts for PostgreSQL.
+|Specifies whether to enable `UNNEST`-based batch inserts for PostgreSQL and CockroachDB.
 
-When enabled, uses PostgreSQL `UNNEST()` for batch inserts, which can significantly improve performance by reducing the number of SQL statements executed.
+Set the value to `true` to enable the connector to use `UNNEST()` for batch inserts.
+After you enable batching, instead of submitting multiple SQL statements to the target database, the connector accumulates multiple change events up to the `batch.size` limit, and then submits the events to the target database in a single SQL statement.
+Reducing the number of SQL statements in this way can improve performance for certain workloads.
 This optimization is compatible with `INSERT` and `UPSERT` modes.
 
-For information about the performance benefits of enabling the UNNEST function, see link:https://www.tigerdata.com/blog/boosting-postgres-insert-performance["Boosting Postgres Insert Performance"^] in the Tiger Data blog.
+For topics that receive a high volume of updates for the same primary key, you can further improve the effectiveness of batching by setting <<jdbc-property-use-reduction-buffer, `+use.reduction.buffer+`>> to `true`.
+This setting enables the connector to combine multiple events for a primary key into a single final operation before it writes to the database.
+
+If a batch includes multiple events for the same primary key while `use.reduction.buffer` is set to `false`, the attempt to combine statements fails, and the database returns the following error:
+
+`ON CONFLICT command cannot affect row a second time.`
+
+The task then stops.
+
+ifdef::community[]
+[NOTE]
+====
+This issue is fixed in the sink connector framework mode (the default) in {prodname} version 3.8.0.Alpha1 and newer versions or when enabling the sink framework mode (`internal.enable.sces=true`) in older versions of {prodname}.
+
+In `deduplication` mode (xref:jdbc-property-buffer-mode[`buffer.mode=deduplication`]) it was working before,
+in `passthrough` mode (xref:jdbc-property-buffer-mode[`buffer.mode=passthrough`]) batches are split on duplicate keys and the issue does not occur.
+====
+endif::community[]
+
+
+For more information about how the connector's use of the UNNEST function improves write performance for PostgreSQL and CockroachDB databases, see the following resources:
+
+* link:https://www.tigerdata.com/blog/boosting-postgres-insert-performance["Boosting Postgres Insert Performance"^] in the Tiger Data blog.
+
+* link:https://www.cockroachlabs.com/docs/stable/performance-best-practices-overview#use-multi-row-statements-instead-of-multiple-single-row-statements["Use multi-row statements instead of multiple single-row statements"^] in the CockroachDB documentation.
+
+|[[jdbc-property-dialect-singlestore-geometry-repair-enabled]]<<jdbc-property-dialect-singlestore-geometry-repair-enabled, `+dialect.singlestore.geometry.repair.enabled+`>>
+|`false`
+|When enabled, the connector rounds SingleStore `GEOGRAPHY` polygon coordinates to eight decimal places and repairs invalid polygonal geometry with JTS GeometryFixer before writing.
+SingleStore validates the resulting polygon on insertion.
 
 |[[jdbc-property-dialect-sqlserver-identity-insert]]<<jdbc-property-dialect-sqlserver-identity-insert, `+dialect.sqlserver.identity.insert+`>>
 |`false`
@@ -1915,6 +2037,28 @@ Note that if you set `_consumer.max.poll.records_` in the Connect worker propert
 You can also configure the connector’s underlying consumer’s `_max.poll.records_` using `_consumer.override.max.poll.records_` in the connector configuration.
 ====
 
+ifdef::community[]
+|[[jdbc-property-buffer-mode]]<<jdbc-property-buffer-mode, `+buffer.mode+`>>
+|`deduplication`
+|Controls how records with the same key are handled within a batch.
+The following options are available:
+
+`deduplication`:: (Default) Records with the same key are deduplicated within a batch using last-write-wins semantics.
+If multiple events share the same key, only the most recent event is kept.
+When no primary key is configured (xref:jdbc-property-primary-key-mode[`primary.key.mode`] is `none`), each record receives a unique sequence number, so no deduplication occurs.
+`passthrough`:: All events are preserved without deduplication.
+When duplicate keys are encountered, the current batch contents are flushed before the new record is added, ensuring that each batch contains no duplicate keys.
+When no primary key is configured, each record receives a unique sequence number and the buffer behaves identically to `deduplication` mode.
+
+For more details on how batching works, see xref:jdbc-sink-batching-and-buffering[].
+
+[NOTE]
+====
+This property is part of the sink connector framework introduced in {prodname} version 3.8.0.Alpha1.
+====
+endif::community[]
+
+
 |[[jdbc-property-use-reduction-buffer]]<<jdbc-property-use-reduction-buffer, `+use.reduction.buffer+`>>
 |`false`
 |Specifies whether to enable the {prodname} JDBC connector's reduction buffer.
@@ -1929,6 +2073,24 @@ Do not enable the reduction buffer if destination constraints create dependencie
 Reduction by primary key can remove intermediate row states that are required to satisfy secondary unique constraints.
 
 To optimize query processing in a PostgreSQL sink database when the reduction buffer is enabled, you must also enable the database to execute the batched queries by adding the `reWriteBatchedInserts` parameter to the JDBC connection URL.
+
+ifdef::community[]
+[NOTE]
+====
+This property is deprecated and has no effect in {prodname} version 3.8.0.Alpha1 and newer versions or when using the sink framework mode. Replaced by xref:jdbc-property-buffer-mode[`buffer.mode`].
+====
+
+
+|[[jdbc-property-cloud-events-schema-name-pattern]]<<jdbc-property-cloud-events-schema-name-pattern, `+cloud.events.schema.name.pattern+`>>
+|`+.*CloudEvents\\.Envelope$+`
+|A regular expression pattern that the connector uses to identify CloudEvents messages by matching the schema name of incoming records.
+When a record's schema name matches this pattern, the connector treats the record as a CloudEvents envelope and extracts the payload accordingly.
+
+[NOTE]
+====
+This property is part of the sink connector framework introduced in {prodname} version 3.8.0.Alpha1.
+====
+endif::community[]
 
 |[[jdbc-property-field-include-list]]<<jdbc-property-field-include-list, `+field.include.list+`>>
 |_empty string_
@@ -1948,6 +2110,8 @@ If you include this property in the configuration, do not set the `field.include
 |5
 |Specifies the maximum number of retries that the connector performs after an attempt to flush changes to the target database results in certain database errors.
 If the number of retries exceeds the retry value, the sink connector enters a _FAILED_ state.
+The connector applies the same limit when a lock conflict, such as a deadlock with a concurrent task, aborts the reading, creation, or alteration of a destination table during schema evolution.
+Setting this property to `0` disables these retries as well.
 
 |[[jdbc-property-flush-retry-delay-ms]]<<jdbc-property-flush-retry-delay-ms, `+flush.retry.delay.ms+`>>
 |1000
@@ -1956,6 +2120,7 @@ If the number of retries exceeds the retry value, the sink connector enters a _F
 ====
 When you set both the `flush.retry.delay.ms` and xref:jdbc-property-flush-max-retries[`flush.max.retries`] properties, it can affect the behavior of the Kafka link:https://kafka.apache.org/documentation/#consumerconfigs_max.poll.interval.ms[max.poll.interval.ms] property.
 To prevent the connector from rebalancing, set the total retry time (flush.retry.delay.ms * flush.max.retries) to a value that is less than the value of `max.poll.interval.ms` (default is 5 minutes).
+Because lock conflicts during schema evolution are retried separately before the flush, a single batch can spend up to several times this total retry time waiting, so leave enough headroom below `max.poll.interval.ms`.
 ====
 
 |[[jdbc-property-timestamp-clamp-out-of-range-values]]<<jdbc-property-timestamp-clamp-out-of-range-values, `+timestamp.clamp.out.of.range.values+`>>
@@ -1976,7 +2141,7 @@ Clamping alters the stored value; enable this option only when a lossy represent
 
 The following table describes the properties that allow you to customize the naming strategies the {prodname} JDBC sink connector uses to resolve destination table names and column names from incoming event data.
 
-[cols="30%a,25%a,45%a"]
+[cols="30%a,25%a,45%a",options="header"]
 |===
 |Property |Default |Description
 

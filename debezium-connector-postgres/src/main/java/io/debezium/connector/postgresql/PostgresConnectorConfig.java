@@ -696,6 +696,17 @@ public class PostgresConnectorConfig extends RelationalDatabaseConnectorConfig {
             .withImportance(Importance.LOW)
             .withDescription("The timeout in seconds for the creation of the replication slot.");
 
+    public static final Field WAL_SEARCH_WARNING_INTERVAL_MS = Field.createInternal("wal.search.warning.interval.ms")
+            .withDisplayName("WAL resume position search warning interval (ms)")
+            .withType(Type.LONG)
+            .withGroup(Field.createGroupEntry(Field.Group.CONNECTION_ADVANCED_REPLICATION))
+            .withWidth(Width.SHORT)
+            .withDefault(60_000L)
+            .withImportance(Importance.LOW)
+            .withDescription("The interval in milliseconds after which a warning is logged when the search for the WAL resume position "
+                    + "has not received any new LSN from the server. The warning is repeated at each interval. A value of 0 disables the warning.")
+            .withValidation(Field::isNonNegativeLong);
+
     public static final Field PUBLICATION_NAME = Field.create("publication.name")
             .withDisplayName("Publication")
             .withType(Type.STRING)
@@ -1147,7 +1158,8 @@ public class PostgresConnectorConfig extends RelationalDatabaseConnectorConfig {
     public static final Field UNAVAILABLE_VALUE_PLACEHOLDER = RelationalDatabaseConnectorConfig.UNAVAILABLE_VALUE_PLACEHOLDER
             .withDescription("Specify the constant that will be provided by Debezium to indicate that " +
                     "the original value is a toasted value not provided by the database. " +
-                    "If starts with 'hex:' prefix it is expected that the rest of the string represents hexadecimal encoded octets.");
+                    "If starts with 'hex:' prefix it is expected that the rest of the string represents hexadecimal encoded octets.")
+            .withValidation(ConnectorConfigValidationHelper::validateHexPrefixedValue);
 
     public static final Field MONEY_FRACTION_DIGITS = Field.create("money.fraction.digits")
             .withDisplayName("Money fraction digits")
@@ -1516,6 +1528,10 @@ public class PostgresConnectorConfig extends RelationalDatabaseConnectorConfig {
         return Duration.ofMillis(getConfig().getLong(PostgresConnectorConfig.XMIN_FETCH_INTERVAL));
     }
 
+    protected Duration getWalSearchWarningInterval() {
+        return Duration.ofMillis(getConfig().getLong(PostgresConnectorConfig.WAL_SEARCH_WARNING_INTERVAL_MS));
+    }
+
     public LsnFlushMode getLsnFlushMode() {
         return lsnFlushMode;
     }
@@ -1531,8 +1547,8 @@ public class PostgresConnectorConfig extends RelationalDatabaseConnectorConfig {
     @Override
     public byte[] getUnavailableValuePlaceholder() {
         String placeholder = getConfig().getString(UNAVAILABLE_VALUE_PLACEHOLDER);
-        if (placeholder.startsWith("hex:")) {
-            return Strings.hexStringToByteArray(placeholder.substring(4));
+        if (placeholder.startsWith(ConnectorConfigValidationHelper.HEX_PREFIX)) {
+            return Strings.hexStringToByteArray(placeholder.substring(ConnectorConfigValidationHelper.HEX_PREFIX.length()));
         }
         return placeholder.getBytes();
     }

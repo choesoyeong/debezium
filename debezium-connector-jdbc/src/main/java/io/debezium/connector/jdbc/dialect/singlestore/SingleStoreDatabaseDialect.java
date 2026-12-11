@@ -52,7 +52,8 @@ public class SingleStoreDatabaseDialect extends MariaDbDatabaseDialect {
         registerType(JsonType.INSTANCE);
         registerType(ArrayToJsonType.INSTANCE);
         registerType(MapToJsonType.INSTANCE);
-        registerType(GeometryType.INSTANCE);
+        registerType(StructToJsonType.INSTANCE);
+        registerType(new GeometryType());
         registerType(PointType.INSTANCE);
         registerType(FloatVectorType.INSTANCE);
         registerType(DoubleVectorType.INSTANCE);

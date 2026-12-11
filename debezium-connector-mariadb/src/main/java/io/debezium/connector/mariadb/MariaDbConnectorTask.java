@@ -146,7 +146,7 @@ public class MariaDbConnectorTask extends BinlogSourceTask<MariaDbPartition, Mar
         final SnapshotterService snapshotterService = connectorConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
         final Snapshotter snapshotter = snapshotterService.getSnapshotter();
 
-        validateBinlogConfiguration(snapshotter, connection);
+        validateBinlogConfiguration(snapshotter, connection, connectorConfig);
 
         // If the binlog position is not available, it is necessary to re-execute the snapshot
         if (validateSnapshotFeasibility(snapshotter, previousOffsets.getTheOnlyOffset(), connection)) {
@@ -170,6 +170,8 @@ public class MariaDbConnectorTask extends BinlogSourceTask<MariaDbPartition, Mar
         }
 
         validateSchemaHistory(connectorConfig, connection::validateLogPosition, previousOffsets, schema, snapshotter);
+
+        validateSignalDataCollection(connectorConfig, connection);
 
         LOGGER.info("Reconnecting after validating schema recovery");
 
@@ -338,7 +340,8 @@ public class MariaDbConnectorTask extends BinlogSourceTask<MariaDbPartition, Mar
                 connectorConfig.binaryHandlingMode(),
                 connectorConfig.isTimeAdjustedEnabled() ? MariaDbValueConverters::adjustTemporal : x -> x,
                 connectorConfig.getEventConvertingFailureHandlingMode(),
-                connectorConfig.getServiceRegistry());
+                connectorConfig.getServiceRegistry(),
+                connectorConfig.getUnavailableValuePlaceholder());
     }
 
     private BinlogFieldReader getFieldReader(MariaDbConnectorConfig connectorConfig) {

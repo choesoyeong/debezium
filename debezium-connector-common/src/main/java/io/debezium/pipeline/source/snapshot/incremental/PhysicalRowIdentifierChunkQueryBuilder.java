@@ -82,7 +82,7 @@ public class PhysicalRowIdentifierChunkQueryBuilder<T extends DataCollectionId> 
     }
 
     private Column buildPhysicalColumn(Table table) {
-        ColumnEditor columnEditor = Column.editor()
+        ColumnEditor columnEditor = connectorConfig.getRelationalMetadataFactory().columnEditor()
                 .name(physicalColumnName)
                 .jdbcType(physicalJdbcType)
                 .nativeType(physicalNativeType)
@@ -184,7 +184,7 @@ public class PhysicalRowIdentifierChunkQueryBuilder<T extends DataCollectionId> 
     @Override
     protected List<Column> getOrderByColumns(IncrementalSnapshotContext<T> context, Table table) {
         if (usesPhysicalIdentifier(context)) {
-            List<Column> pkColumns = getKeyMapper().getKeyKolumns(table);
+            List<Column> pkColumns = getKeyMapper().getKeyColumns(table);
             if (!pkColumns.isEmpty()) {
                 return pkColumns;
             }
@@ -260,12 +260,5 @@ public class PhysicalRowIdentifierChunkQueryBuilder<T extends DataCollectionId> 
 
     protected String getPrefetchOrderByExpression() {
         return physicalIdentifierExpression;
-    }
-
-    /**
-     * Builds a quoted table reference for {@code FROM} clauses.
-     */
-    protected String buildTableReference(Table table) {
-        return jdbcConnection.quotedTableIdString(table.id());
     }
 }

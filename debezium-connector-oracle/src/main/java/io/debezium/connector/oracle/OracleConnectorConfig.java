@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -39,7 +40,9 @@ import io.debezium.connector.SourceInfoStructMaker;
 import io.debezium.connector.oracle.jdbc.CaptureMode;
 import io.debezium.connector.oracle.jdbc.OracleJdbcConfiguration;
 import io.debezium.connector.oracle.logminer.buffered.infinispan.RemoteInfinispanCacheProvider;
+import io.debezium.connector.oracle.logminer.buffered.packed.ChunkCompressor;
 import io.debezium.connector.oracle.logminer.logwriter.LogWriterFlushStrategy;
+import io.debezium.connector.oracle.relational.OracleRelationalMetadataFactory;
 import io.debezium.connector.oracle.util.OracleUtils;
 import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.relational.ColumnFilterMode;
@@ -65,8 +68,14 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     protected final static int DEFAULT_QUERY_FETCH_SIZE = 10_000;
 
     protected final static Duration ARCHIVE_LOG_ONLY_POLL_TIME = Duration.ofMillis(10_000);
+    protected final static Duration DEFAULT_LOG_MINING_POLL_INTERVAL = Duration.ofMillis(1_000);
 
     protected final static long DEFAULT_RESUME_POSITION_INTERVAL = 10_000L;
+
+    public static final int DEFAULT_LOG_MINING_BUFFER_CHUNK_SIZE = 64 * 1024;
+    public static final int DEFAULT_LOG_MINING_BUFFER_GROWTH_MAX = 64 * 1024;
+    public static final int MIN_LOG_MINING_BUFFER_GROWTH_MAX = 1024;
+    public static final int DEFAULT_LOG_MINING_BUFFER_PROCESSED_TRANSACTIONS_MAX = 1_000_000;
 
     public static final Field PORT = RelationalDatabaseConnectorConfig.PORT
             .withDefault(DEFAULT_PORT);
@@ -130,12 +139,13 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withWidth(Width.SHORT)
             .withImportance(Importance.LOW)
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTOR_SNAPSHOT))
-            .withDescription("Controls how the connector holds locks on tables while performing the schema snapshot. The default is 'shared', "
-                    + "which means the connector will hold a table lock that prevents exclusive table access for just the initial portion of the snapshot "
-                    + "while the database schemas and other metadata are being read. The remaining work in a snapshot involves selecting all rows from "
-                    + "each table, and this is done using a flashback query that requires no locks. However, in some cases it may be desirable to avoid "
-                    + "locks entirely which can be done by specifying 'none'. This mode is only safe to use if no schema changes are happening while the "
-                    + "snapshot is taken.");
+            .withDescription("Controls how the connector holds locks on tables while performing the snapshot. The default is 'shared', "
+                    + "which means the connector will hold a ROW SHARE table lock for the duration of the snapshot. The lock allows other sessions "
+                    + "to read and write the table and prevents most DDL on it; however, Oracle non-blocking DDL such as ALTER TABLE ADD COLUMN is "
+                    + "still permitted and would invalidate the flashback query used to read the table data (ORA-01466). Specifying 'extended' "
+                    + "holds a SHARE table lock instead, which prevents all DDL but also blocks writes to the table for the duration of the snapshot. "
+                    + "In some cases it may be desirable to avoid locks entirely which can be done by specifying 'none'. This mode is only safe "
+                    + "to use if no schema changes are happening while the snapshot is taken.");
 
     public static final Field CONNECTOR_ADAPTER = Field.create(ConfigurationNames.DATABASE_CONFIG_PREFIX + "connection.adapter")
             .withDisplayName("Connector adapter")
@@ -237,6 +247,7 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withImportance(Importance.LOW)
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTION_ADVANCED))
             .withDefault(false)
+            .withValidation(OracleConnectorConfig::validateLogMiningArchiveLogOnlyMode)
             .withDescription("When set to 'false', the default, the connector will mine both archive log and redo logs to emit change events. " +
                     "When set to 'true', the connector will only mine archive logs. There are circumstances where its advantageous to only " +
                     "mine archive logs and accept latency in event emission due to frequent revolving redo logs.");
@@ -249,6 +260,17 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTION_ADVANCED))
             .withDefault(ARCHIVE_LOG_ONLY_POLL_TIME.toMillis())
             .withDescription("The interval in milliseconds to wait between polls checking to see if the SCN is in the archive logs.");
+
+    public static final Field LOG_MINING_POLL_INTERVAL_MS = Field.create("log.mining.poll.interval.ms")
+            .withDisplayName("The interval in milliseconds to wait between LogMiner mining passes")
+            .withType(Type.LONG)
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.LOW)
+            .withGroup(Field.createGroupEntry(Field.Group.CONNECTION_ADVANCED))
+            .withDefault(DEFAULT_LOG_MINING_POLL_INTERVAL.toMillis())
+            .withValidation(Field::isPositiveLong)
+            .withDescription("The interval in milliseconds that the connector waits between each LogMiner mining pass. " +
+                    "Increase this value to reduce how frequently the connector polls the database for changes.");
 
     public static final Field LOG_MINING_READ_ONLY = Field.create("log.mining.read.only")
             .withDisplayName("Runs the connector in read-only mode")
@@ -440,6 +462,7 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withValidation(Field::isNonNegativeLong)
             .withDescription("The number of events a transaction can include before the transaction is discarded. " +
                     "This is useful for managing buffer memory and/or space when dealing with very large transactions. " +
+                    "Changes undone by a rollback to a savepoint count toward the threshold until the transaction commits. " +
                     "Defaults to 0, meaning that no threshold is applied and transactions can have unlimited events.");
 
     public static final Field LOG_MINING_BUFFER_INFINISPAN_CACHE_GLOBAL = Field.create("log.mining.buffer.infinispan.cache.global")
@@ -451,23 +474,25 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withValidation(OracleConnectorConfig::validateLogMiningInfinispanCacheConfiguration)
             .withDescription("Specifies the XML configuration for the Infinispan 'global' configuration");
 
+    @Deprecated
     public static final Field LOG_MINING_BUFFER_INFINISPAN_CACHE_TRANSACTIONS = Field.create("log.mining.buffer.infinispan.cache.transactions")
             .withDisplayName("Infinispan 'transactions' cache configuration")
             .withType(Type.STRING)
             .withWidth(Width.LONG)
             .withImportance(Importance.LOW)
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTION_ADVANCED))
-            .withValidation(OracleConnectorConfig::validateLogMiningInfinispanCacheConfiguration)
-            .withDescription("Specifies the XML configuration for the Infinispan 'transactions' cache");
+            .withValidation(OracleConnectorConfig::validateRemovedTransactionsCacheOption)
+            .withDescription("No longer used; transactions are kept on the heap and the 'transactions' cache has been removed.");
 
+    @Deprecated
     public static final Field LOG_MINING_BUFFER_INFINISPAN_CACHE_PROCESSED_TRANSACTIONS = Field.create("log.mining.buffer.infinispan.cache.processed_transactions")
             .withDisplayName("Infinispan 'processed-transactions' cache configuration")
             .withType(Type.STRING)
             .withWidth(Width.LONG)
             .withImportance(Importance.LOW)
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTION_ADVANCED))
-            .withValidation(OracleConnectorConfig::validateLogMiningInfinispanCacheConfiguration)
-            .withDescription("Specifies the XML configuration for the Infinispan 'processed-transactions' cache");
+            .withValidation(OracleConnectorConfig::validateRemovedProcessedTransactionsCacheOption)
+            .withDescription("No longer used; recently processed transactions are kept on the heap and the 'processed-transactions' cache has been removed.");
 
     public static final Field LOG_MINING_BUFFER_INFINISPAN_CACHE_EVENTS = Field.create("log.mining.buffer.infinispan.cache.events")
             .withDisplayName("Infinispan 'events' cache configurations")
@@ -478,23 +503,15 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withValidation(OracleConnectorConfig::validateLogMiningInfinispanCacheConfiguration)
             .withDescription("Specifies the XML configuration for the Infinispan 'events' cache");
 
-    public static final Field LOG_MINING_BUFFER_INFINISPAN_CACHE_ROLLBACKS = Field.create("log.mining.buffer.infinispan.cache.rollbacks")
-            .withDisplayName("Infinispan 'rollbacks' cache configuration")
-            .withType(Type.STRING)
-            .withWidth(Width.LONG)
-            .withImportance(Importance.LOW)
-            .withGroup(Field.createGroupEntry(Field.Group.CONNECTION_ADVANCED))
-            .withValidation(OracleConnectorConfig::validateLogMiningInfinispanCacheConfiguration)
-            .withDescription("Specifies the XML configuration for the Infinispan 'rollbacks' cache");
-
+    @Deprecated
     public static final Field LOG_MINING_BUFFER_INFINISPAN_CACHE_SCHEMA_CHANGES = Field.create("log.mining.buffer.infinispan.cache.schema_changes")
             .withDisplayName("Infinispan 'schema-changes' cache configuration")
             .withType(Type.STRING)
             .withWidth(Width.LONG)
             .withImportance(Importance.LOW)
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTION_ADVANCED))
-            .withValidation(OracleConnectorConfig::validateLogMiningInfinispanCacheConfiguration)
-            .withDescription("Specifies the XML configuration for the Infinispan 'schema-changes' cache");
+            .withValidation(OracleConnectorConfig::validateRemovedSchemaChangesCacheOption)
+            .withDescription("No longer used; the 'schema-changes' cache has been removed.");
 
     public static final Field LOG_MINING_BUFFER_DROP_ON_STOP = Field.create("log.mining.buffer.drop.on.stop")
             .withDisplayName("Controls whether the buffer cache is dropped when connector is stopped")
@@ -503,7 +520,8 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withWidth(Width.SHORT)
             .withImportance(Importance.LOW)
             .withDescription("When set to true the underlying buffer cache is not retained when the connector is stopped. " +
-                    "When set to false (the default), the buffer cache is retained across restarts.");
+                    "When set to false (the default), the buffer cache is left in place when the connector stops, " +
+                    "and the connector clears it when it starts again.");
 
     public static final Field LOG_MINING_LOG_QUERY_MAX_RETRIES = Field.createInternal("log.mining.log.query.max.retries")
             .withDisplayName("Maximum number of retries before failing to locate redo logs")
@@ -658,14 +676,25 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withDefault(false)
             .withValidation(OracleConnectorConfig::validateLogMiningIncludeRedoSql);
 
-    public static final Field SNAPSHOT_DATABASE_ERRORS_MAX_RETRIES = Field.create("snapshot.database.errors.max.retries")
-            .withDisplayName("The maximum number of retries before snapshot database errors are not retried")
-            .withType(Type.INT)
-            .withDefault(0)
+    public static final Field LOG_MINING_INCLUDE_INTERNAL_EVENTS = Field.createInternal("log.mining.include.internal.events")
+            .withDisplayName("Specifies whether the connector mines INTERNAL events")
+            .withType(Type.BOOLEAN)
             .withWidth(Width.SHORT)
             .withImportance(Importance.LOW)
-            .withValidation(Field::isNonNegativeInteger)
-            .withDescription("The number of attempts to retry database errors during snapshots before failing.");
+            .withDefault(true)
+            .withDescription("When 'true', the default, every INTERNAL event is mined and buffered with its transaction, without its redo SQL. "
+                    + "The buffered adapter reads them when the transaction commits, to resolve a ROLLBACK TO SAVEPOINT of an out-of-line LOB "
+                    + "change and to leave out the abandoned attempt of a statement that Oracle rolled back and ran again. "
+                    + "Setting it to 'false' is only meant for diagnosis.");
+
+    @Deprecated
+    public static final Field LOG_MINING_INCLUDE_INTERNAL_EVENTS_REMOVED = Field.create("log.mining.include.internal.events")
+            .withDisplayName("Specifies whether the connector mines INTERNAL events")
+            .withType(Type.BOOLEAN)
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.LOW)
+            .withValidation(OracleConnectorConfig::validateRemovedIncludeInternalEventsOption)
+            .withDescription("No longer used; INTERNAL events are always mined.");
 
     public static final Field LOG_MINING_BUFFER_EHCACHE_GLOBAL_CONFIG = Field.create("log.mining.buffer.ehcache.global.config")
             .withDisplayName("Defines any global configuration for the Ehcache transaction buffer")
@@ -676,32 +705,32 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withDescription("Specifies any Ehcache global configurations such as services or persistence. " +
                     "This cannot include <cache/> nor <default-serializers/> tags as these are managed by Debezium.");
 
+    @Deprecated
     public static final Field LOG_MINING_BUFFER_EHCACHE_TRANSACTIONS_CONFIG = Field.create("log.mining.buffer.ehcache.transactions.config")
             .withDisplayName("Defines the partial ehcache configuration for the transaction cache")
             .withType(Type.STRING)
             .withWidth(Width.LONG)
             .withImportance(Importance.LOW)
-            .withValidation(OracleConnectorConfig::validateEhcacheCacheConfigField)
-            .withDescription("Specifies the inner body the Ehcache <cache/> tag for the transaction cache, but " +
-                    "should not include the <key-type/> nor the <value-type/> attributes as these are managed by Debezium.");
+            .withValidation(OracleConnectorConfig::validateRemovedTransactionsCacheOption)
+            .withDescription("No longer used; transactions are kept on the heap and the 'transactions' cache has been removed.");
 
+    @Deprecated
     public static final Field LOG_MINING_BUFFER_EHCACHE_PROCESSED_TRANSACTIONS_CONFIG = Field.create("log.mining.buffer.ehcache.processedtransactions.config")
             .withDisplayName("Defines the partial ehcache configuration for the processed transaction cache")
             .withType(Type.STRING)
             .withWidth(Width.LONG)
             .withImportance(Importance.LOW)
-            .withValidation(OracleConnectorConfig::validateEhcacheCacheConfigField)
-            .withDescription("Specifies the inner body the Ehcache <cache/> tag for the processed transaction cache, but " +
-                    "should not include the <key-type/> nor the <value-type/> attributes as these are managed by Debezium.");
+            .withValidation(OracleConnectorConfig::validateRemovedProcessedTransactionsCacheOption)
+            .withDescription("No longer used; recently processed transactions are kept on the heap and the 'processed-transactions' cache has been removed.");
 
+    @Deprecated
     public static final Field LOG_MINING_BUFFER_EHCACHE_SCHEMA_CHANGES_CONFIG = Field.create("log.mining.buffer.ehcache.schemachanges.config")
             .withDisplayName("Defines the partial ehcache configuration for the schema changes cache")
             .withType(Type.STRING)
             .withWidth(Width.LONG)
             .withImportance(Importance.LOW)
-            .withValidation(OracleConnectorConfig::validateEhcacheCacheConfigField)
-            .withDescription("Specifies the inner body the Ehcache <cache/> tag for the schema changes cache, but " +
-                    "should not include the <key-type/> nor the <value-type/> attributes as these are managed by Debezium.");
+            .withValidation(OracleConnectorConfig::validateRemovedSchemaChangesCacheOption)
+            .withDescription("No longer used; the schema changes cache has been removed.");
 
     public static final Field LOG_MINING_BUFFER_EHCACHE_EVENTS_CONFIG = Field.create("log.mining.buffer.ehcache.events.config")
             .withDisplayName("Defines the partial ehcache configuration for the events cache")
@@ -710,15 +739,6 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withImportance(Importance.LOW)
             .withValidation(OracleConnectorConfig::validateEhcacheCacheConfigField)
             .withDescription("Specifies the inner body the Ehcache <cache/> tag for the events cache, but " +
-                    "should not include the <key-type/> nor the <value-type/> attributes as these are managed by Debezium.");
-
-    public static final Field LOG_MINING_BUFFER_EHCACHE_ROLLBACKS_CONFIG = Field.create("log.mining.buffer.ehcache.rollbacks.config")
-            .withDisplayName("Defines the partial ehcache configuration for the rollbacks cache")
-            .withType(Type.STRING)
-            .withWidth(Width.LONG)
-            .withImportance(Importance.LOW)
-            .withValidation(OracleConnectorConfig::validateEhcacheCacheConfigField)
-            .withDescription("Specifies the inner body the Ehcache <cache/> tag for the rollbacks cache, but " +
                     "should not include the <key-type/> nor the <value-type/> attributes as these are managed by Debezium.");
 
     public static final Field OBJECT_ID_CACHE_SIZE = Field.createInternal("object.id.cache.size")
@@ -791,6 +811,56 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
                     "emit a DML event. By default, deferred transaction metadata is retained for 24 hours. " +
                     "This is independent of log.mining.transaction.retention.ms which governs cached transactions with events.");
 
+    public static final Field LOG_MINING_BUFFER_CHUNK_SIZE = Field.create("log.mining.buffer.chunk.size")
+            .withDisplayName("Transaction buffer payload chunk size")
+            .withType(Type.INT)
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.LOW)
+            .withDefault(DEFAULT_LOG_MINING_BUFFER_CHUNK_SIZE)
+            .withValidation(Field::isPositiveInteger)
+            .withDescription("The size in bytes of the chunks in which the transaction buffer stores the redo SQL and other " +
+                    "values of the consecutive events of a transaction. A full chunk is compressed as " +
+                    "log.mining.buffer.compression specifies, and stored on the heap for the memory buffer type, or in the " +
+                    "events cache for the Ehcache and Infinispan buffer types.");
+
+    public static final Field LOG_MINING_BUFFER_COMPRESSION = Field.create("log.mining.buffer.compression")
+            .withDisplayName("Transaction buffer chunk compression")
+            .withEnum(LogMiningBufferCompression.class, LogMiningBufferCompression.LZ4)
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.LOW)
+            .withDescription("Specifies how the transaction buffer compresses a payload chunk once it is full. " +
+                    "Compression reduces the space that a transaction's redo SQL occupies, on the heap or in the events cache, " +
+                    "at the cost of compressing each chunk while mining and decompressing it when the transaction commits. " + System.lineSeparator() +
+                    "lz4 - Chunks are compressed with LZ4." + System.lineSeparator() +
+                    "none - Chunks are not compressed, for use where space is plentiful or the stored data does not compress well." + System.lineSeparator());
+
+    public static final Field LOG_MINING_BUFFER_GROWTH_MAX = Field.create("log.mining.buffer.growth.max")
+            .withDisplayName("Transaction buffer growth cap")
+            .withType(Type.INT)
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.LOW)
+            .withDefault(DEFAULT_LOG_MINING_BUFFER_GROWTH_MAX)
+            .withValidation(Field.RangeValidator.atLeast(MIN_LOG_MINING_BUFFER_GROWTH_MAX))
+            .withDescription("The most event slots by which the transaction buffer grows the per-event arrays of a " +
+                    "transaction at a time. The arrays double until a step reaches this value and grow by this value from then " +
+                    "on, which bounds the unused slots of a large transaction. Every buffer type keeps these arrays on the heap. " +
+                    "The arrays are copied each time they grow, so a lower value copies the events of a large transaction more " +
+                    "often. The value must be at least " + MIN_LOG_MINING_BUFFER_GROWTH_MAX + ".");
+
+    public static final Field LOG_MINING_BUFFER_REREAD_TRANSACTIONS = Field.create("log.mining.buffer.reread.transactions")
+            .withDisplayName("Re-read buffered transactions")
+            .withType(Type.BOOLEAN)
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.LOW)
+            .withDefault(true)
+            .withDescription("Controls whether each mining step re-reads buffered transactions from the start of the oldest " +
+                    "in-flight transaction while the transaction buffer is not empty. " +
+                    "When enabled (the default), changes that LogMiner returns after a mining step with a lower SCN than " +
+                    "rows already read are captured. " +
+                    "When disabled, the read position advances to the last processed SCN when 'lob.enabled' is false or " +
+                    "when 'log.mining.buffer.deferred.transaction.start' is enabled, which reduces re-reads but can silently " +
+                    "lose changes to tables with out-of-line LOB or XML columns.");
+
     public static final Field LEGACY_DECIMAL_HANDLING_STRATEGY = Field.create("legacy.decimal.handling.strategy")
             .withDisplayName("Use legacy decimal handling strategy")
             .withType(Type.BOOLEAN)
@@ -799,6 +869,10 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withDefault(false)
             .withDescription("Uses the legacy decimal handling behavior before DBZ-7882");
 
+    /**
+     * @deprecated the CTE query mode has been removed, this option is only kept to warn users that still set it.
+     */
+    @Deprecated
     public static final Field LOG_MINING_USE_CTE_QUERY = Field.createInternal("log.mining.use.cte.query")
             .withDisplayName("Use CTE-based query")
             .withType(Type.BOOLEAN)
@@ -806,7 +880,18 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             .withImportance(Importance.LOW)
             .withDefault(false)
             .withValidation(OracleConnectorConfig::validateLogMiningUseCteQuery)
-            .withDescription("Uses a CTE query to exclude non-relevant transaction markers");
+            .withDescription("No longer used; the CTE query mode has been removed.");
+
+    public static final Field LOG_MINING_BUFFER_PROCESSED_TRANSACTIONS_MAX = Field.createInternal("log.mining.buffer.processed.transactions.max")
+            .withDisplayName("Recently processed transactions cap")
+            .withType(Type.INT)
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.LOW)
+            .withDefault(DEFAULT_LOG_MINING_BUFFER_PROCESSED_TRANSACTIONS_MAX)
+            .withValidation(Field::isNonNegativeInteger)
+            .withDescription("The most recently processed transactions that the transaction buffer remembers, so that their rows are " +
+                    "skipped when they are mined again. When the cap is reached, the oldest are forgotten first, which only costs " +
+                    "buffering such a transaction again until its commit is recognized. Set to 0 for no cap.");
 
     public static final Field LOG_MINING_REDO_THREAD_SCN_ADJUSTMENT = Field.createInternal("log.mining.redo.thread.scn.adjustment")
             .withDisplayName("SCN adjustment value")
@@ -851,24 +936,28 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
                     LOG_MINING_BUFFER_TYPE, LOG_MINING_BUFFER_TRACK_RS_ID, LOG_MINING_BUFFER_TRACK_CLIENT_ID, LOG_MINING_BUFFER_TRACK_USERNAME,
                     LOG_MINING_BUFFER_TRACK_COMMIT_TIMESTAMP, LOG_MINING_BUFFER_TRACK_START_TIMESTAMP,
                     LOG_MINING_BUFFER_DROP_ON_STOP, LOG_MINING_BUFFER_INFINISPAN_CACHE_GLOBAL,
-                    LOG_MINING_BUFFER_INFINISPAN_CACHE_TRANSACTIONS, LOG_MINING_BUFFER_INFINISPAN_CACHE_EVENTS, LOG_MINING_BUFFER_INFINISPAN_CACHE_ROLLBACKS,
+                    LOG_MINING_BUFFER_INFINISPAN_CACHE_TRANSACTIONS, LOG_MINING_BUFFER_INFINISPAN_CACHE_EVENTS,
                     LOG_MINING_BUFFER_INFINISPAN_CACHE_PROCESSED_TRANSACTIONS, LOG_MINING_BUFFER_INFINISPAN_CACHE_SCHEMA_CHANGES,
-                    LOG_MINING_BUFFER_TRANSACTION_EVENTS_THRESHOLD, LOG_MINING_ARCHIVE_LOG_ONLY_SCN_POLL_INTERVAL_MS,
+                    LOG_MINING_BUFFER_TRANSACTION_EVENTS_THRESHOLD, LOG_MINING_ARCHIVE_LOG_ONLY_SCN_POLL_INTERVAL_MS, LOG_MINING_POLL_INTERVAL_MS,
                     LOG_MINING_LOG_QUERY_MAX_RETRIES, LOG_MINING_LOG_BACKOFF_INITIAL_DELAY_MS,
                     LOG_MINING_LOG_BACKOFF_MAX_DELAY_MS, LOG_MINING_SESSION_MAX_MS, LOG_MINING_WINDOW_MAX_MS, LOG_MINING_TRANSACTION_SNAPSHOT_BOUNDARY_MODE,
                     LOG_MINING_READ_ONLY, LOG_MINING_FLUSH_TABLE_NAME, LOG_MINING_QUERY_FILTER_MODE, LOG_MINING_RESTART_CONNECTION, LOG_MINING_MAX_SCN_DEVIATION_MS,
-                    LOG_MINING_SCHEMA_CHANGES_USERNAME_EXCLUDE_LIST, LOG_MINING_INCLUDE_REDO_SQL, OLR_SOURCE, OLR_HOST, OLR_PORT,
+                    LOG_MINING_SCHEMA_CHANGES_USERNAME_EXCLUDE_LIST, LOG_MINING_INCLUDE_REDO_SQL, LOG_MINING_INCLUDE_INTERNAL_EVENTS,
+                    LOG_MINING_INCLUDE_INTERNAL_EVENTS_REMOVED, OLR_SOURCE, OLR_HOST, OLR_PORT,
                     LOG_MINING_BUFFER_EHCACHE_GLOBAL_CONFIG, LOG_MINING_BUFFER_EHCACHE_TRANSACTIONS_CONFIG, LOG_MINING_BUFFER_EHCACHE_PROCESSED_TRANSACTIONS_CONFIG,
-                    LOG_MINING_BUFFER_EHCACHE_SCHEMA_CHANGES_CONFIG, LOG_MINING_BUFFER_EHCACHE_EVENTS_CONFIG, LOG_MINING_BUFFER_EHCACHE_ROLLBACKS_CONFIG,
+                    LOG_MINING_BUFFER_EHCACHE_SCHEMA_CHANGES_CONFIG, LOG_MINING_BUFFER_EHCACHE_EVENTS_CONFIG,
                     LOG_MINING_SQL_RELAXED_QUOTE_DETECTION, LOG_MINING_CLIENTID_INCLUDE_LIST, LOG_MINING_CLIENTID_EXCLUDE_LIST, LOG_MINING_RESUME_POSITION_INTERVAL_MS,
-                    LOG_MINING_BUFFER_DEFERRED_TRANSACTION_START, LOG_MINING_BUFFER_DEFERRED_TRANSACTION_RETENTION_MS, LOG_MINING_PATH_DICTIONARY,
+                    LOG_MINING_BUFFER_DEFERRED_TRANSACTION_START, LOG_MINING_BUFFER_DEFERRED_TRANSACTION_RETENTION_MS, LOG_MINING_BUFFER_REREAD_TRANSACTIONS,
+                    LOG_MINING_PATH_DICTIONARY,
+                    LOG_MINING_BUFFER_CHUNK_SIZE, LOG_MINING_BUFFER_COMPRESSION, LOG_MINING_BUFFER_GROWTH_MAX,
+                    LOG_MINING_BUFFER_PROCESSED_TRANSACTIONS_MAX,
                     LOG_MINING_USE_CTE_QUERY,
                     LOG_MINING_REDO_THREAD_SCN_ADJUSTMENT, LOG_MINING_HASH_AREA_SIZE, LOG_MINING_SORT_AREA_SIZE, LOG_MINING_LOG_COUNT_MIN,
                     LOG_MINING_LOG_COUNT_GROWTH_MAX)
             .group(Field.Group.CONNECTOR, INTERVAL_HANDLING_MODE, UNAVAILABLE_VALUE_PLACEHOLDER, BINARY_HANDLING_MODE, SCHEMA_NAME_ADJUSTMENT_MODE,
                     LEGACY_DECIMAL_HANDLING_STRATEGY)
             .group(Field.Group.CONNECTOR_ADVANCED, QUERY_FETCH_SIZE, OBJECT_ID_CACHE_SIZE)
-            .group(Field.Group.CONNECTOR_SNAPSHOT, SNAPSHOT_MODE, SNAPSHOT_ENHANCEMENT_TOKEN, SNAPSHOT_LOCKING_MODE, SNAPSHOT_DATABASE_ERRORS_MAX_RETRIES)
+            .group(Field.Group.CONNECTOR_SNAPSHOT, SNAPSHOT_MODE, SNAPSHOT_ENHANCEMENT_TOKEN, SNAPSHOT_LOCKING_MODE)
             .group(Field.Group.CONNECTOR, SOURCE_INFO_STRUCT_MAKER, SIGNAL_DATA_COLLECTION)
             .create();
 
@@ -899,7 +988,6 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     private final String snapshotEnhancementToken;
     private final SnapshotLockingMode snapshotLockingMode;
     private final int queryFetchSize;
-    private final int snapshotRetryDatabaseErrorsMaxRetries;
     private final int objectIdToTableIdCacheSize;
     private final boolean legacyDecimalHandlingStrategy;
 
@@ -910,12 +998,17 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     private final Duration logMiningTransactionRetention;
     private final boolean archiveLogOnlyMode;
     private final Duration archiveLogOnlyScnPollTime;
+    private final Duration logMiningPollInterval;
     private final boolean lobEnabled;
     private final Set<String> logMiningUsernameIncludes;
     private final Set<String> logMiningUsernameExcludes;
     private final LogMiningBufferType logMiningBufferType;
     private final long logMiningBufferTransactionEventsThreshold;
     private final boolean logMiningBufferDropOnStop;
+    private final int logMiningBufferChunkSize;
+    private final LogMiningBufferCompression logMiningBufferCompression;
+    private final int logMiningBufferGrowthMax;
+    private final int logMiningBufferProcessedTransactionsMax;
     private final int logMiningLogFileQueryMaxRetries;
     private final Duration logMiningInitialDelay;
     private final Duration logMiningMaxDelay;
@@ -930,12 +1023,12 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     private final String logMiningInifispanGlobalConfiguration;
     private final Set<String> logMiningSchemaChangesUsernameExcludes;
     private final Boolean logMiningIncludeRedoSql;
+    private final boolean logMiningIncludeInternalEvents;
     private final Configuration logMiningEhCacheConfiguration;
     private final boolean logMiningUseSqlRelaxedQuoteDetection;
     private final Set<String> logMiningClientIdIncludes;
     private final Set<String> logMiningClientIdExcludes;
     private final String logMiningPathToDictionary;
-    private final boolean logMiningUseCteQuery;
     private final OracleJdbcConfiguration oracleJdbcConfig;
     private final Integer logMiningRedoThreadScnAdjustment;
     private final Long logMiningHashAreaSize;
@@ -948,6 +1041,7 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     private final boolean logMiningBufferTrackStartTimestamp;
     private final boolean logMiningDeferredTransactionStart;
     private final Duration logMiningDeferredTransactionRetention;
+    private final boolean logMiningBufferRereadTransactions;
     private final Integer logMiningMinimumLogCount;
     private final Integer logMiningLogCountGrowthMax;
 
@@ -987,7 +1081,6 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
         this.captureMode = CaptureMode.parse(config.getString(CAPTURE_MODE));
 
         this.queryFetchSize = config.getInteger(QUERY_FETCH_SIZE);
-        this.snapshotRetryDatabaseErrorsMaxRetries = config.getInteger(SNAPSHOT_DATABASE_ERRORS_MAX_RETRIES);
 
         // LogMiner
         this.logMiningStrategy = LogMiningStrategy.parse(config.getString(LOG_MINING_STRATEGY));
@@ -1000,7 +1093,12 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
         this.logMiningBufferType = LogMiningBufferType.parse(config.getString(LOG_MINING_BUFFER_TYPE));
         this.logMiningBufferTransactionEventsThreshold = config.getLong(LOG_MINING_BUFFER_TRANSACTION_EVENTS_THRESHOLD);
         this.logMiningBufferDropOnStop = config.getBoolean(LOG_MINING_BUFFER_DROP_ON_STOP);
+        this.logMiningBufferChunkSize = config.getInteger(LOG_MINING_BUFFER_CHUNK_SIZE);
+        this.logMiningBufferCompression = LogMiningBufferCompression.parse(config.getString(LOG_MINING_BUFFER_COMPRESSION));
+        this.logMiningBufferGrowthMax = config.getInteger(LOG_MINING_BUFFER_GROWTH_MAX);
+        this.logMiningBufferProcessedTransactionsMax = config.getInteger(LOG_MINING_BUFFER_PROCESSED_TRANSACTIONS_MAX);
         this.archiveLogOnlyScnPollTime = Duration.ofMillis(config.getInteger(LOG_MINING_ARCHIVE_LOG_ONLY_SCN_POLL_INTERVAL_MS));
+        this.logMiningPollInterval = Duration.ofMillis(config.getLong(LOG_MINING_POLL_INTERVAL_MS));
         this.logMiningLogFileQueryMaxRetries = config.getInteger(LOG_MINING_LOG_QUERY_MAX_RETRIES);
         this.logMiningInitialDelay = Duration.ofMillis(config.getLong(LOG_MINING_LOG_BACKOFF_INITIAL_DELAY_MS));
         this.logMiningMaxDelay = Duration.ofMillis(config.getLong(LOG_MINING_LOG_BACKOFF_MAX_DELAY_MS));
@@ -1014,22 +1112,12 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
         this.logMiningInifispanGlobalConfiguration = config.getString(LOG_MINING_BUFFER_INFINISPAN_CACHE_GLOBAL);
         this.logMiningSchemaChangesUsernameExcludes = Strings.setOf(config.getString(LOG_MINING_SCHEMA_CHANGES_USERNAME_EXCLUDE_LIST), String::new);
         this.logMiningIncludeRedoSql = config.getBoolean(LOG_MINING_INCLUDE_REDO_SQL);
+        this.logMiningIncludeInternalEvents = config.getBoolean(LOG_MINING_INCLUDE_INTERNAL_EVENTS);
         this.logMiningUseSqlRelaxedQuoteDetection = config.getBoolean(LOG_MINING_SQL_RELAXED_QUOTE_DETECTION);
         this.logMiningClientIdIncludes = Strings.setOfTrimmed(config.getString(LOG_MINING_CLIENTID_INCLUDE_LIST), String::new);
         this.logMiningClientIdExcludes = Strings.setOfTrimmed(config.getString(LOG_MINING_CLIENTID_EXCLUDE_LIST), String::new);
         this.logMiningPathToDictionary = config.getString(LOG_MINING_PATH_DICTIONARY);
-        this.logMiningUseCteQuery = config.getBoolean(LOG_MINING_USE_CTE_QUERY);
-
-        // Initialize logMiningWindowMaxMs, but disable if CTE is enabled as they are incompatible
-        final Duration configuredWindowMaxMs = Duration.ofMillis(config.getLong(LOG_MINING_WINDOW_MAX_MS));
-        if (this.logMiningUseCteQuery && !configuredWindowMaxMs.isZero()) {
-            LOGGER.warn("The log.mining.window.max.ms feature is not compatible with log.mining.use.cte.query. " +
-                    "The log.mining.window.max.ms feature will be disabled.");
-            this.logMiningWindowMaxMs = Duration.ZERO;
-        }
-        else {
-            this.logMiningWindowMaxMs = configuredWindowMaxMs;
-        }
+        this.logMiningWindowMaxMs = Duration.ofMillis(config.getLong(LOG_MINING_WINDOW_MAX_MS));
 
         this.oracleJdbcConfig = OracleJdbcConfiguration.adaptWithSubset(config);
         this.logMiningRedoThreadScnAdjustment = config.getInteger(LOG_MINING_REDO_THREAD_SCN_ADJUSTMENT);
@@ -1042,6 +1130,7 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
         this.logMiningBufferTrackStartTimestamp = config.getBoolean(LOG_MINING_BUFFER_TRACK_START_TIMESTAMP);
         this.logMiningDeferredTransactionStart = config.getBoolean(LOG_MINING_BUFFER_DEFERRED_TRANSACTION_START);
         this.logMiningDeferredTransactionRetention = Duration.ofMillis(config.getLong(LOG_MINING_BUFFER_DEFERRED_TRANSACTION_RETENTION_MS));
+        this.logMiningBufferRereadTransactions = config.getBoolean(LOG_MINING_BUFFER_REREAD_TRANSACTIONS);
         this.logMiningMinimumLogCount = config.getInteger(LOG_MINING_LOG_COUNT_MIN);
         this.logMiningLogCountGrowthMax = config.getInteger(LOG_MINING_LOG_COUNT_GROWTH_MAX);
 
@@ -1064,6 +1153,15 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
 
     public String getPdbName() {
         return pdbName;
+    }
+
+    /**
+     * Returns {@code true} when the connector is configured against a pluggable database
+     * (CDB+PDB), i.e. {@link #getPdbName()} is set. Useful at call sites that need to
+     * conditionally switch a session to the PDB before issuing user-table queries.
+     */
+    public boolean isUsingPluggableDatabase() {
+        return !Strings.isNullOrBlank(pdbName);
     }
 
     public String getCatalogName() {
@@ -1091,13 +1189,14 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
         return queryFetchSize;
     }
 
-    public int getSnapshotRetryDatabaseErrorsMaxRetries() {
-        return snapshotRetryDatabaseErrorsMaxRetries;
-    }
-
     @Override
     public HistoryRecordComparator getHistoryRecordComparator() {
         return getAdapter().getHistoryRecordComparator();
+    }
+
+    @Override
+    public OracleRelationalMetadataFactory getRelationalMetadataFactory() {
+        return OracleRelationalMetadataFactory.INSTANCE;
     }
 
     /**
@@ -1262,9 +1361,18 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     public enum SnapshotLockingMode implements EnumeratedValue {
         /**
          * This mode will allow concurrent access to the table during the snapshot but prevents any
-         * session from acquiring any table-level exclusive lock.
+         * session from acquiring a table-level exclusive lock for the duration of the snapshot. This
+         * prevents most DDL on the table, but Oracle non-blocking DDL such as {@code ALTER TABLE ADD COLUMN}
+         * does not require an exclusive lock and is still permitted.
          */
         SHARED("shared"),
+
+        /**
+         * This mode prevents any DDL on the table, including Oracle non-blocking DDL, for the duration
+         * of the snapshot. Other sessions can still read the table but any write is blocked until the
+         * snapshot completes.
+         */
+        EXTENDED("extended"),
 
         /**
          * This mode will avoid using ANY table locks during the snapshot process.
@@ -1523,7 +1631,7 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
          * This strategy uses LogMiner with data dictionary in online catalog.
          * This option will not capture DDL, but acts fast on REDO LOG switch events
          */
-        ONLINE_CATALOG("online_catalog"),
+        ONLINE_CATALOG("online_catalog", false),
 
         /**
          * This strategy uses LogMiner with data dictionary in REDO LOG files.
@@ -1532,31 +1640,44 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
          * @deprecated to be removed in Debezium 3.7, use {@link #HYBRID} or {@link #ONLINE_CATALOG} instead
          */
         @Deprecated
-        CATALOG_IN_REDO("redo_log_catalog"),
+        CATALOG_IN_REDO("redo_log_catalog", false),
 
         /**
          * This strategy uses LogMiner with data dictionary located in ORACLE read-only server.
          * This option need the path location of the dictionary file.
          * This option is a combination with the {@code redo_log_catalog} strategy.
          */
-        DICTIONARY_FROM_FILE("dictionary_from_file"),
+        DICTIONARY_FROM_FILE("dictionary_from_file", true),
 
         /**
          * This strategy combines the performance of {@code online_catalog} with the schema capture capabilities of
          * the {@code redo_log_catalog} strategy. If LogMiner fails to reconstruct a DML event, this strategy will
          * default to using Debezium's schema metadata to reconstruct the DML in-flight when LogMiner cannot.
          */
-        HYBRID("hybrid");
+        HYBRID("hybrid", true);
 
         private final String value;
+        private final boolean dictionaryMismatchPossible;
 
-        LogMiningStrategy(String value) {
+        LogMiningStrategy(String value, boolean dictionaryMismatchPossible) {
             this.value = value;
+            this.dictionaryMismatchPossible = dictionaryMismatchPossible;
         }
 
         @Override
         public String getValue() {
             return value;
+        }
+
+        /**
+         * Whether LogMiner's data dictionary can describe an object differently than the database does,
+         * requiring the connector to fall back on its own relational model to resolve the object's name
+         * and columns.
+         *
+         * @return true if the dictionary may not describe the redo being mined, false otherwise
+         */
+        public boolean isDictionaryMismatchPossible() {
+            return dictionaryMismatchPossible;
         }
 
         /**
@@ -1646,6 +1767,57 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
             return bufferType;
         }
 
+    }
+
+    public enum LogMiningBufferCompression implements EnumeratedValue {
+        /**
+         * A full payload chunk is compressed with LZ4. This is the default.
+         */
+        LZ4("lz4", ChunkCompressor::lz4),
+
+        /**
+         * Payload chunks are not compressed.
+         */
+        NONE("none", () -> ChunkCompressor.NONE);
+
+        private final String value;
+        private final Supplier<ChunkCompressor> compressorSupplier;
+
+        LogMiningBufferCompression(String value, Supplier<ChunkCompressor> compressorSupplier) {
+            this.value = value;
+            this.compressorSupplier = compressorSupplier;
+        }
+
+        @Override
+        public String getValue() {
+            return value;
+        }
+
+        /**
+         * @return the compressor that the transaction buffer applies to a full payload chunk
+         */
+        public ChunkCompressor compressor() {
+            return compressorSupplier.get();
+        }
+
+        /**
+         * Determine if the supplied value is one of the predefined options.
+         *
+         * @param value the configuration property value; may not be null
+         * @return the matching option, or null if no match is found
+         */
+        public static LogMiningBufferCompression parse(String value) {
+            if (value == null) {
+                return null;
+            }
+            value = value.trim();
+            for (LogMiningBufferCompression compression : LogMiningBufferCompression.values()) {
+                if (compression.getValue().equalsIgnoreCase(value)) {
+                    return compression;
+                }
+            }
+            return null;
+        }
     }
 
     public enum LogMiningQueryFilterMode implements EnumeratedValue {
@@ -1851,6 +2023,13 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     }
 
     /**
+     * @return the duration that the connector waits between each LogMiner mining pass
+     */
+    public Duration getLogMiningPollInterval() {
+        return logMiningPollInterval;
+    }
+
+    /**
      * @return true if LOB fields are to be captured; false otherwise to not capture LOB fields.
      */
     public boolean isLobEnabled() {
@@ -1932,6 +2111,34 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
      */
     public boolean isLogMiningBufferDropOnStop() {
         return logMiningBufferDropOnStop;
+    }
+
+    /**
+     * @return the capacity in bytes of a payload chunk of the transaction buffer
+     */
+    public int getLogMiningBufferChunkSize() {
+        return logMiningBufferChunkSize;
+    }
+
+    /**
+     * @return how the transaction buffer compresses a payload chunk once it is full
+     */
+    public LogMiningBufferCompression getLogMiningBufferCompression() {
+        return logMiningBufferCompression;
+    }
+
+    /**
+     * @return the most event slots the transaction buffer grows a transaction's per-event arrays by at a time
+     */
+    public int getLogMiningBufferGrowthMax() {
+        return logMiningBufferGrowthMax;
+    }
+
+    /**
+     * @return the most recently processed transactions the transaction buffer remembers, {@code 0} for no cap
+     */
+    public int getLogMiningBufferProcessedTransactionsMax() {
+        return logMiningBufferProcessedTransactionsMax;
     }
 
     /**
@@ -2040,6 +2247,13 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     }
 
     /**
+     * @return true if INTERNAL events are to be captured.
+     */
+    public boolean isLogMiningIncludeInternalEvents() {
+        return logMiningIncludeInternalEvents;
+    }
+
+    /**
      * Returns the logical source to stream changes from when connecting to OpenLogReplicator.
      *
      * @return the logical source name
@@ -2113,13 +2327,6 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     }
 
     /**
-     * Get whether the mining session should use a CTE-based query.
-     */
-    public boolean isLogMiningUseCteQuery() {
-        return logMiningUseCteQuery;
-    }
-
-    /**
      * The interval that the unbuffered resume position is recalculated.
      */
     public Duration getResumePositionUpdateInterval() {
@@ -2138,6 +2345,14 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
     @Override
     public OracleJdbcConfiguration getJdbcConfig() {
         return oracleJdbcConfig;
+    }
+
+    /**
+     * Whether buffered transactions are re-read from the start of the oldest in-flight transaction on each
+     * mining step while the transaction buffer is not empty.
+     */
+    public boolean isLogMiningBufferRereadTransactions() {
+        return logMiningBufferRereadTransactions;
     }
 
     /**
@@ -2305,6 +2520,22 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
                     LOGGER.warn("The configured '{}' of {} meets or exceeds '{}' of {}; automatic log count growth is disabled " +
                             "and each mining step targets the configured minimum.",
                             LOG_MINING_LOG_COUNT_MIN.name(), minimumLogCount, LOG_MINING_LOG_COUNT_GROWTH_MAX.name(), growthMax);
+                }
+            }
+        }
+        return 0;
+    }
+
+    public static int validateLogMiningArchiveLogOnlyMode(Configuration config, Field field, ValidationOutput problems) {
+        if (isLogMiner(config)) {
+            final CaptureMode captureMode = CaptureMode.parse(config.getString(CAPTURE_MODE));
+            if (CaptureMode.PHYSICAL_STANDBY == captureMode) {
+                final boolean archiveLogOnlyMode = config.getBoolean(LOG_MINING_ARCHIVE_LOG_ONLY_MODE);
+                if (!archiveLogOnlyMode) {
+                    problems.accept(LOG_MINING_ARCHIVE_LOG_ONLY_MODE, archiveLogOnlyMode,
+                            "The '%s' property must be set to 'true' when '%s' is '%s'".formatted(
+                                    LOG_MINING_ARCHIVE_LOG_ONLY_MODE, CAPTURE_MODE, CaptureMode.PHYSICAL_STANDBY.getValue()));
+                    return 1;
                 }
             }
         }
@@ -2498,16 +2729,61 @@ public class OracleConnectorConfig extends HistorizedRelationalDatabaseConnector
         return 0;
     }
 
+    @SuppressWarnings("deprecation")
     public static int validateLogMiningUseCteQuery(Configuration config, Field field, ValidationOutput problems) {
         if (config.getBoolean(LOG_MINING_USE_CTE_QUERY)) {
-            // When using the CTE, the LogMiningQueryFilterMode must be set
-            final String queryFilterMode = config.getString(LOG_MINING_QUERY_FILTER_MODE);
-            final LogMiningQueryFilterMode filterMode = LogMiningQueryFilterMode.parse(queryFilterMode);
-            if (filterMode == null || filterMode == LogMiningQueryFilterMode.NONE) {
-                problems.accept(LOG_MINING_USE_CTE_QUERY, true,
-                        "To use CTE query mode, a value must be specified for `log.mining.query.filter.mode`");
-                return 1;
-            }
+            // The CTE query mode has been removed, only inform the user that the option has no effect.
+            // This is done during validation rather than in the constructor so that it is logged on start-up
+            // and not every time a configuration object is created.
+            LOGGER.warn("The '{}' option is no longer supported, the CTE query mode has been removed. " +
+                    "The connector will use the standard LogMiner query instead, which emits transaction markers " +
+                    "for all transactions and honors '{}' if set.",
+                    LOG_MINING_USE_CTE_QUERY.name(), LOG_MINING_WINDOW_MAX_MS.name());
+        }
+        return 0;
+    }
+
+    public static int validateRemovedIncludeInternalEventsOption(Configuration config, Field field, ValidationOutput problems) {
+        if (config.hasKey(field.name())) {
+            // INTERNAL events are always mined, only inform the user that the option has no effect.
+            // This is done during validation rather than in the constructor so that it is logged on start-up
+            // and not every time a configuration object is created.
+            LOGGER.warn("The '{}' option is no longer used, INTERNAL events are always mined, so that ROLLBACK TO SAVEPOINT and statements "
+                    + "that Oracle rolls back and runs again are handled correctly. The option can be removed from the configuration.", field.name());
+        }
+        return 0;
+    }
+
+    public static int validateRemovedSchemaChangesCacheOption(Configuration config, Field field, ValidationOutput problems) {
+        if (config.hasKey(field.name())) {
+            // The schema changes cache has been removed, only inform the user that the option has no effect.
+            // This is done during validation rather than in the constructor so that it is logged on start-up
+            // and not every time a configuration object is created.
+            LOGGER.warn("The '{}' option is no longer used, the schema changes cache has been removed. The option can be removed " +
+                    "from the configuration, and an existing 'schema-changes' cache can be deleted.", field.name());
+        }
+        return 0;
+    }
+
+    public static int validateRemovedTransactionsCacheOption(Configuration config, Field field, ValidationOutput problems) {
+        if (config.hasKey(field.name())) {
+            // The transactions cache has been removed, only inform the user that the option has no effect.
+            // This is done during validation rather than in the constructor so that it is logged on start-up
+            // and not every time a configuration object is created.
+            LOGGER.warn("The '{}' option is no longer used, transaction metadata (not events) are kept on the heap and the 'transactions' cache has been " +
+                    "removed. The option can be removed from the configuration, and an existing 'transactions' cache can be deleted.", field.name());
+        }
+        return 0;
+    }
+
+    public static int validateRemovedProcessedTransactionsCacheOption(Configuration config, Field field, ValidationOutput problems) {
+        if (config.hasKey(field.name())) {
+            // The processed transactions cache has been removed, only inform the user that the option has no effect.
+            // This is done during validation rather than in the constructor so that it is logged on start-up
+            // and not every time a configuration object is created.
+            LOGGER.warn("The '{}' option is no longer used, recently processed transactions are kept on the heap and the " +
+                    "'processed-transactions' cache has been removed. The option can be removed from the configuration, and an existing " +
+                    "'processed-transactions' cache can be deleted.", field.name());
         }
         return 0;
     }

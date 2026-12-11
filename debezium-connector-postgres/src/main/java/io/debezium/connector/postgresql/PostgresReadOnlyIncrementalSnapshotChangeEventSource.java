@@ -91,6 +91,13 @@ public class PostgresReadOnlyIncrementalSnapshotChangeEventSource<P extends Post
     }
 
     @Override
+    protected boolean requiresRollbackAfterChunkFailure() {
+        // PostgreSQL aborts the whole transaction on a failed statement, so every later query on the
+        // connection fails until it is rolled back.
+        return true;
+    }
+
+    @Override
     protected void preIncrementalSnapshotStart() {
         super.preIncrementalSnapshotStart();
 
@@ -172,11 +179,17 @@ public class PostgresReadOnlyIncrementalSnapshotChangeEventSource<P extends Post
 
         Long eventTxId = offsetContext.getSourceInfo().getInt64(SourceInfo.TXID_KEY);
 
+        // A non-transactional logical decoding message carries no transaction id.
+        if (eventTxId == null) {
+            LOGGER.trace("Event txId is null, cannot close window");
+            return;
+        }
+
         LOGGER.debug("Event txId {}, snapshot is running {}, reachedHighWatermark {}",
                 eventTxId, getContext().snapshotRunning(), getContext().isTransactionVisible(eventTxId));
 
         LOGGER.trace("Incremental snapshot context {}", getContext());
-        if (getContext().snapshotRunning() && maxInProgressTransactionCommitted(eventTxId)) {
+        if (getContext().snapshotRunning() && getContext().isPastHighWatermark(eventTxId)) {
             getContext().closeWindow();
             sendWindowEvents(partition, offsetContext);
             readChunk(partition, offsetContext);
@@ -219,15 +232,6 @@ public class PostgresReadOnlyIncrementalSnapshotChangeEventSource<P extends Post
         catch (SQLException e) {
             throw new DebeziumException(e);
         }
-    }
-
-    private boolean maxInProgressTransactionCommitted(Long eventTxId) {
-
-        if (getContext().getHighWatermark() == null) {
-            return false;
-        }
-
-        return getContext().getHighWatermark().getXMax().equals(eventTxId);
     }
 
     private void forceNewTransactionId() {

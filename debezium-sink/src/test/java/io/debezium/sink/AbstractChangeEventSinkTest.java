@@ -10,6 +10,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
@@ -18,9 +19,12 @@ import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import io.debezium.connector.common.UUIDUtils;
 import io.debezium.data.Envelope;
+import io.debezium.dlq.ErrorReporters;
 import io.debezium.doc.FixFor;
 import io.debezium.metadata.CollectionId;
+import io.debezium.openlineage.ConnectorContext;
 import io.debezium.sink.batch.Batch;
 
 class AbstractChangeEventSinkTest {
@@ -176,7 +180,7 @@ class AbstractChangeEventSinkTest {
     void deduplicatingBufferShouldCollapseByKey() {
         sink = new TestChangeEventSink(config
                 .withPrimaryKeyMode(SinkConnectorConfig.PrimaryKeyMode.RECORD_KEY)
-                .withKeyedMessageBatchMode(SinkConnectorConfig.KeyedMessageBatchMode.DEDUPLICATION));
+                .withBufferMode(SinkConnectorConfig.BufferMode.DEDUPLICATION));
 
         consumeAndFlush(List.of(
                 createKeyedSinkRecord((byte) 1, "John"),
@@ -192,7 +196,7 @@ class AbstractChangeEventSinkTest {
     void keyedPassthroughShouldPreserveAllEvents() {
         sink = new TestChangeEventSink(config
                 .withPrimaryKeyMode(SinkConnectorConfig.PrimaryKeyMode.RECORD_KEY)
-                .withKeyedMessageBatchMode(SinkConnectorConfig.KeyedMessageBatchMode.PASSTHROUGH));
+                .withBufferMode(SinkConnectorConfig.BufferMode.PASSTHROUGH));
 
         consumeAndFlush(List.of(
                 createKeyedSinkRecord((byte) 1, "John"),
@@ -208,7 +212,7 @@ class AbstractChangeEventSinkTest {
     void keyedPassthroughShouldSplitBatchesAtDuplicateKey() {
         sink = new TestChangeEventSink(config
                 .withPrimaryKeyMode(SinkConnectorConfig.PrimaryKeyMode.RECORD_KEY)
-                .withKeyedMessageBatchMode(SinkConnectorConfig.KeyedMessageBatchMode.PASSTHROUGH));
+                .withBufferMode(SinkConnectorConfig.BufferMode.PASSTHROUGH));
 
         consumeAndFlush(List.of(
                 createKeyedSinkRecord((byte) 1, "John"),
@@ -225,7 +229,7 @@ class AbstractChangeEventSinkTest {
     void keyedPassthroughMultipleDuplicatesShouldProduceMultipleBatches() {
         sink = new TestChangeEventSink(config
                 .withPrimaryKeyMode(SinkConnectorConfig.PrimaryKeyMode.RECORD_KEY)
-                .withKeyedMessageBatchMode(SinkConnectorConfig.KeyedMessageBatchMode.PASSTHROUGH));
+                .withBufferMode(SinkConnectorConfig.BufferMode.PASSTHROUGH));
 
         consumeAndFlush(List.of(
                 createKeyedSinkRecord((byte) 1, "v1"),
@@ -242,7 +246,7 @@ class AbstractChangeEventSinkTest {
     void deduplicatingBufferMultipleDuplicatesShouldCollapse() {
         sink = new TestChangeEventSink(config
                 .withPrimaryKeyMode(SinkConnectorConfig.PrimaryKeyMode.RECORD_KEY)
-                .withKeyedMessageBatchMode(SinkConnectorConfig.KeyedMessageBatchMode.DEDUPLICATION));
+                .withBufferMode(SinkConnectorConfig.BufferMode.DEDUPLICATION));
 
         consumeAndFlush(List.of(
                 createKeyedSinkRecord((byte) 1, "v1"),
@@ -277,7 +281,8 @@ class AbstractChangeEventSinkTest {
         final List<Batch> writtenBatches = new ArrayList<>();
 
         TestChangeEventSink(SinkConnectorConfig config) {
-            super(config);
+            super(config, ErrorReporters.nop(),
+                    new ConnectorContext("Dummy", AbstractChangeEventSink.class.getName(), "-1", "1.0", UUIDUtils.generateNewUUID(), Map.of()));
         }
 
         @Override
@@ -327,7 +332,7 @@ class AbstractChangeEventSinkTest {
     private static SinkRecord createTruncateSinkRecord() {
         Schema sourceSchema = SchemaBuilder.struct().field("ts_ms", Schema.INT64_SCHEMA).build();
         Schema envelopeSchema = SchemaBuilder.struct()
-                .name("server1.schema.table.Envelope")
+                .name("server1.schema.collectionId.Envelope")
                 .field(Envelope.FieldName.SOURCE, sourceSchema)
                 .field(Envelope.FieldName.OPERATION, Schema.STRING_SCHEMA)
                 .field(Envelope.FieldName.TIMESTAMP, Schema.OPTIONAL_INT64_SCHEMA)

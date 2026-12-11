@@ -41,6 +41,7 @@ import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.PostgresConnection.PostgresValueConverterBuilder;
 import io.debezium.connector.postgresql.connection.PostgresDefaultValueConverter;
 import io.debezium.connector.postgresql.connection.ReplicationConnection;
+import io.debezium.connector.postgresql.metrics.PostgresChangeEventSourceMetricsFactory;
 import io.debezium.connector.postgresql.spi.SlotCreationResult;
 import io.debezium.connector.postgresql.spi.SlotState;
 import io.debezium.document.DocumentReader;
@@ -51,7 +52,6 @@ import io.debezium.pipeline.ChangeEventSourceCoordinator;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.GuardrailValidator;
-import io.debezium.pipeline.metrics.DefaultChangeEventSourceMetricsFactory;
 import io.debezium.pipeline.notification.NotificationService;
 import io.debezium.pipeline.signal.SignalProcessor;
 import io.debezium.pipeline.spi.OffsetContext;
@@ -130,7 +130,8 @@ public class PostgresConnectorTask extends BaseSourceTask<PostgresPartition, Pos
                 typeRegistry);
 
         MainConnectionProvidingConnectionFactory<PostgresConnection> connectionFactory = new DefaultMainConnectionProvidingConnectionFactory<>(
-                () -> new PostgresConnection(connectorConfig.getJdbcConfig(), sharedTypeRegistry, valueConverterBuilder, PostgresConnection.CONNECTION_GENERAL));
+                () -> new PostgresConnection(connectorConfig.getJdbcConfig(), sharedTypeRegistry, valueConverterBuilder, PostgresConnection.CONNECTION_GENERAL,
+                        connectorConfig.isSchemaCommentsHistoryEnabled()));
         // Global JDBC connection used both for snapshotting and streaming.
         // Must be able to resolve datatypes.
         jdbcConnection = connectionFactory.mainConnection();
@@ -158,7 +159,8 @@ public class PostgresConnectorTask extends BaseSourceTask<PostgresPartition, Pos
         final Clock clock = Clock.system();
 
         // Manual Bean Registration
-        beanRegistryJdbcConnection = connectionFactory.newConnection();
+        // No value converter builder, so the connection is not opened until a consumer such as a post processor uses it
+        beanRegistryJdbcConnection = new PostgresConnection(connectorConfig.getJdbcConfig(), sharedTypeRegistry, null, PostgresConnection.CONNECTION_GENERAL);
         connectorConfig.getBeanRegistry().add(StandardBeanNames.CONFIGURATION, config);
         connectorConfig.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, connectorConfig);
         connectorConfig.getBeanRegistry().add(StandardBeanNames.DATABASE_SCHEMA, schema);
@@ -171,12 +173,12 @@ public class PostgresConnectorTask extends BaseSourceTask<PostgresPartition, Pos
         final Snapshotter snapshotter = snapshotterService.getSnapshotter();
 
         try {
-            checkWalLevel(beanRegistryJdbcConnection, snapshotterService);
+            checkWalLevel(jdbcConnection, snapshotterService);
         }
         catch (SQLException e) {
 
-            LOGGER.error("Failed testing connection for {} with user '{}'", beanRegistryJdbcConnection.connectionString(),
-                    beanRegistryJdbcConnection.username(), e);
+            LOGGER.error("Failed testing connection for {} with user '{}'", jdbcConnection.connectionString(),
+                    jdbcConnection.username(), e);
         }
 
         // Validate guardrail limits for captured tables to prevent loading excessive table schemas into memory
@@ -188,6 +190,8 @@ public class PostgresConnectorTask extends BaseSourceTask<PostgresPartition, Pos
         }
 
         validateSchemaHistory(connectorConfig, jdbcConnection::validateLogPosition, previousOffsets, schema, snapshotter);
+
+        validateSignalDataCollection(connectorConfig, jdbcConnection);
 
         LoggingContext.PreviousContext previousContext = taskContext.configureLoggingContext(CONTEXT_NAME);
 
@@ -282,7 +286,7 @@ public class PostgresConnectorTask extends BaseSourceTask<PostgresPartition, Pos
                             replicationConnection,
                             slotCreatedInfo,
                             slotInfo),
-                    new DefaultChangeEventSourceMetricsFactory<>(),
+                    new PostgresChangeEventSourceMetricsFactory(),
                     dispatcher,
                     schema,
                     snapshotterService,

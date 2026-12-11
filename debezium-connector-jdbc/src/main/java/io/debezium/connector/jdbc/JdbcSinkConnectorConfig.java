@@ -67,6 +67,7 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
     public static final String POSTGRES_UNNEST_INSERT = "dialect.postgres.unnest.insert.enabled";
     public static final String SQLSERVER_IDENTITY_INSERT = "dialect.sqlserver.identity.insert";
     public static final String STARROCKS_CATALOG_NAME = "dialect.starrocks.catalog.name";
+    public static final String SINGLESTORE_GEOMETRY_REPAIR_ENABLED = "dialect.singlestore.geometry.repair.enabled";
     // StarRocks identifiers may contain only letters, digits, and underscores, and must not start with a digit.
     // The catalog name is concatenated into a 'SET CATALOG' statement, so it is validated to avoid SQL injection.
     private static final Pattern STARROCKS_CATALOG_NAME_PATTERN = Pattern.compile("[a-zA-Z_][a-zA-Z0-9_]*");
@@ -76,7 +77,9 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
     public static final String CONNECTION_RESTART_ON_ERRORS = "connection.restart.on.errors";
     public static final String TIMESTAMP_CLAMP_OUT_OF_RANGE_VALUES = "timestamp.clamp.out.of.range.values";
 
-    // todo add support for the ValueConverter contract
+    // Keep `NONE` as the default `primary.key.mode` for the JDBC sink connector until Debezium 4
+    public static final Field PRIMARY_KEY_MODE_FIELD = SinkConnectorConfig.PRIMARY_KEY_MODE_FIELD
+            .withEnum(PrimaryKeyMode.class, PrimaryKeyMode.NONE);
 
     public static final Field CONNECTION_PROVIDER_FIELD = Field.create(CONNECTION_PROVIDER)
             .withDisplayName("Connection provider")
@@ -151,9 +154,6 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
                     "'insert' - the default mode, uses standard SQL insert statements; " +
                     "'upsert' - uses upsert semantics for the database if its supported and requires setting primary.key.mode and primary.key.fields;" +
                     "'update' - uses update semantics for the database if its supported.");
-
-    public static final Field DELETE_ENABLED_FIELD = SinkConnectorConfig.DELETE_ENABLED_FIELD
-            .withValidation(JdbcSinkConnectorConfig::validateDeleteEnabled);
 
     public static final Field SCHEMA_EVOLUTION_FIELD = Field.create(SCHEMA_EVOLUTION)
             .withDisplayName("Controls how schema evolution is handled by the sink connector")
@@ -238,6 +238,17 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
                     "is executed on every new connection before any session work. The StarRocks JDBC driver also " +
                     "supports specifying the catalog directly in the connection URL.");
 
+    public static final Field SINGLESTORE_GEOMETRY_REPAIR_ENABLED_FIELD = Field.create(SINGLESTORE_GEOMETRY_REPAIR_ENABLED)
+            .withDisplayName("Repair SingleStore polygons at eight-decimal precision")
+            .withType(Type.BOOLEAN)
+            .withGroup(Field.createGroupEntry(Field.Group.CONNECTOR_ADVANCED))
+            .withWidth(ConfigDef.Width.SHORT)
+            .withImportance(ConfigDef.Importance.LOW)
+            .withDefault(false)
+            .withDescription(
+                    "When enabled, rounds SingleStore GEOGRAPHY polygon coordinates to eight decimal places and uses JTS GeometryFixer to repair invalid polygonal geometry. "
+                            + "SingleStore validates the resulting polygon on insertion. Default is false.");
+
     public static final Field FLUSH_MAX_RETRIES_FIELD = Field.create(FLUSH_MAX_RETRIES)
             .withDisplayName("Max retry count")
             .withType(Type.INT)
@@ -246,7 +257,9 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
             .withImportance(ConfigDef.Importance.LOW)
             .withDefault(5)
             .withDescription("Max retry count when fail to flush. In case of retriable exceptions, " +
-                    "the flush will be retried for the defined max retry count. Default is 5.");
+                    "the flush will be retried for the defined max retry count. The same limit applies when a lock conflict, " +
+                    "such as a deadlock with a concurrent task, aborts reading, creating, or altering a table during schema evolution. " +
+                    "Default is 5.");
 
     public static final Field FLUSH_RETRY_DELAY_MS_FIELD = Field.create(FLUSH_RETRY_DELAY_MS)
             .withDisplayName("Delay to retry flush")
@@ -326,8 +339,9 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
                     POSTGRES_UNNEST_INSERT_FIELD,
                     SQLSERVER_IDENTITY_INSERT_FIELD,
                     STARROCKS_CATALOG_NAME_FIELD,
+                    SINGLESTORE_GEOMETRY_REPAIR_ENABLED_FIELD,
                     BATCH_SIZE_FIELD,
-                    KEYED_MESSAGE_BATCH_MODE_FIELD,
+                    BUFFER_MODE_FIELD,
                     FIELD_INCLUDE_LIST_FIELD,
                     FIELD_EXCLUDE_LIST_FIELD,
                     FLUSH_MAX_RETRIES_FIELD,
@@ -459,11 +473,12 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
     private final boolean postgresUnnestInsert;
     private final boolean sqlServerIdentityInsert;
     private final String starRocksCatalogName;
+    private final boolean singleStoreGeometryRepairEnabled;
     private final int flushMaxRetries;
     private final long flushRetryDelayMs;
     private final int batchSize;
     private final boolean useReductionBuffer;
-    private final KeyedMessageBatchMode keyedMessageBatchMode;
+    private final BufferMode bufferMode;
     private final boolean connectionRestartOnErrors;
     private final boolean timestampClampOutOfRangeValues;
     private final String cloudEventsSchemaNamePattern;
@@ -485,9 +500,10 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
         this.postgresUnnestInsert = config.getBoolean(POSTGRES_UNNEST_INSERT_FIELD);
         this.sqlServerIdentityInsert = config.getBoolean(SQLSERVER_IDENTITY_INSERT_FIELD);
         this.starRocksCatalogName = config.getString(STARROCKS_CATALOG_NAME_FIELD);
+        this.singleStoreGeometryRepairEnabled = config.getBoolean(SINGLESTORE_GEOMETRY_REPAIR_ENABLED_FIELD);
         this.batchSize = config.getInteger(BATCH_SIZE_FIELD);
         this.useReductionBuffer = config.getBoolean(USE_REDUCTION_BUFFER_FIELD);
-        this.keyedMessageBatchMode = KeyedMessageBatchMode.parse(config.getString(KEYED_MESSAGE_BATCH_MODE_FIELD));
+        this.bufferMode = BufferMode.parse(config.getString(BUFFER_MODE_FIELD));
         this.flushMaxRetries = config.getInteger(FLUSH_MAX_RETRIES_FIELD);
         this.flushRetryDelayMs = config.getLong(FLUSH_RETRY_DELAY_MS_FIELD);
         this.connectionRestartOnErrors = config.getBoolean(CONNECTION_RESTART_ON_ERRORS_FIELD);
@@ -572,6 +588,10 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
         return sqlServerIdentityInsert;
     }
 
+    public boolean isSingleStoreGeometryRepairEnabled() {
+        return singleStoreGeometryRepairEnabled;
+    }
+
     @Override
     public int getBatchSize() {
         return batchSize;
@@ -582,8 +602,8 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
     }
 
     @Override
-    public KeyedMessageBatchMode getKeyedMessageBatchMode() {
-        return keyedMessageBatchMode;
+    public BufferMode getBufferMode() {
+        return bufferMode;
     }
 
     @Override
@@ -661,7 +681,7 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
         hibernateConfig.setProperty(AvailableSettings.AGROAL_INITIAL_SIZE, config.getString(CONNECTION_POOL_MIN_SIZE_FIELD));
         hibernateConfig.setProperty(AvailableSettings.AGROAL_MIN_SIZE, config.getString(CONNECTION_POOL_MIN_SIZE_FIELD));
         hibernateConfig.setProperty(AvailableSettings.AGROAL_MAX_SIZE, config.getString(CONNECTION_POOL_MAX_SIZE_FIELD));
-        hibernateConfig.setProperty(AvailableSettings.AGROAL_IDLE_TIMEOUT, Duration.ofMillis(config.getInteger(CONNECTION_POOL_TIMEOUT_FIELD)).toString());
+        hibernateConfig.setProperty(AvailableSettings.AGROAL_IDLE_TIMEOUT, Duration.ofSeconds(config.getInteger(CONNECTION_POOL_TIMEOUT_FIELD)).toString());
 
         // Unless we explicitly set the connectionValidator as default, which checks if the connection is valid
         // the validation on borrow from the pool is not triggered.
@@ -743,26 +763,6 @@ public class JdbcSinkConnectorConfig implements SinkConnectorConfig {
             problems.accept(field, catalogName, "A StarRocks catalog name may contain only letters, digits, and "
                     + "underscores, and must not start with a digit");
             return 1;
-        }
-        return 0;
-    }
-
-    private static int validateDeleteEnabled(Configuration config, Field field, ValidationOutput problems) {
-        if (config.getBoolean(field)) {
-            final PrimaryKeyMode primaryKeyMode = PrimaryKeyMode.parse(config.getString(PRIMARY_KEY_MODE));
-
-            // Allow RECORD_KEY, RECORD_VALUE, and RECORD_HEADER
-            if (!PrimaryKeyMode.RECORD_KEY.equals(primaryKeyMode)
-                    && !PrimaryKeyMode.RECORD_VALUE.equals(primaryKeyMode)
-                    && !PrimaryKeyMode.RECORD_HEADER.equals(primaryKeyMode)) {
-
-                LOGGER.error("When '{}' is set to 'true', the '{}' option must be set to '{}', '{}', or '{}'.",
-                        DELETE_ENABLED, PRIMARY_KEY_MODE,
-                        PrimaryKeyMode.RECORD_KEY.getValue(),
-                        PrimaryKeyMode.RECORD_VALUE.getValue(),
-                        PrimaryKeyMode.RECORD_HEADER.getValue());
-                return 1;
-            }
         }
         return 0;
     }

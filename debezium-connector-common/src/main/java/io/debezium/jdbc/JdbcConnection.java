@@ -29,6 +29,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -60,7 +61,9 @@ import io.debezium.pipeline.source.snapshot.incremental.DefaultChunkQueryBuilder
 import io.debezium.relational.Attribute;
 import io.debezium.relational.Column;
 import io.debezium.relational.ColumnEditor;
+import io.debezium.relational.DefaultRelationalMetadataFactory;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
+import io.debezium.relational.RelationalMetadataFactory;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
@@ -1125,10 +1128,34 @@ public class JdbcConnection implements AutoCloseable {
     }
 
     /**
-     * Retrieves all {@code TableId}s in a given database catalog, mainly used to determine then the captured table.
+     * Returns the given table's columns mapped to their declared sizes, in ordinal order, for use by
+     * signal.data.collection validation.
      *
-     * @param catalogName the catalog/database name
-     * @return set of all table ids for existing table objects
+     * @param tableId the table to inspect
+     * @return an ordered map of column name to declared size
+     * @throws SQLException if an error occurs while accessing the database metadata
+     */
+    public Map<String, Integer> getColumnSizes(TableId tableId) throws SQLException {
+        DatabaseMetaData metadata = connection().getMetaData();
+        try (ResultSet rs = metadata.getColumns(tableId.catalog(), tableId.schema(), tableId.table(), null)) {
+            Map<String, Integer> columnSizes = new LinkedHashMap<>();
+            while (rs.next()) {
+                columnSizes.put(rs.getString(4), rs.getInt(7));
+            }
+            return columnSizes;
+        }
+    }
+
+    /**
+     * Retrieves all {@code TableId}s in a given database catalog, mainly used to determine the captured tables.
+     * <p>
+     * A non-blank {@code catalogName} restricts the result to that catalog. The handling of a {@code null}
+     * or blank catalog is implementation-specific; for example, the binlog implementation returns tables
+     * from every readable database in that case. Callers that require all catalogs should use the
+     * connector-specific overload where one exists.
+     *
+     * @param catalogName the catalog/database name; may be null or blank
+     * @return set of all table ids for existing table objects; never null, possibly empty
      * @throws SQLException if a database exception occurred
      */
     public Set<TableId> getAllTableIds(String catalogName) throws SQLException {
@@ -1224,6 +1251,7 @@ public class JdbcConnection implements AutoCloseable {
         final Set<TableId> tableIds = new HashSet<>();
 
         Map<TableId, List<Attribute>> attributesByTable = new HashMap<>();
+        Map<TableId, String> commentsByTable = new HashMap<>();
 
         int totalTables = 0;
         String schemaNamePattern = createPatternFromName(schemaName, metadata.getSearchStringEscape());
@@ -1239,6 +1267,10 @@ public class JdbcConnection implements AutoCloseable {
                     if (tableFilter == null || tableFilter.isIncluded(tableId)) {
                         tableIds.add(tableId);
                         attributesByTable.putAll(getAttributeDetails(tableId, tableType));
+                        final String comment = readTableComment(rs);
+                        if (!Strings.isNullOrBlank(comment)) {
+                            commentsByTable.put(tableId, comment);
+                        }
                     }
                 }
                 else {
@@ -1280,7 +1312,8 @@ public class JdbcConnection implements AutoCloseable {
             Collections.sort(columns);
             String defaultCharsetName = null; // JDBC does not expose character sets
             List<Attribute> attributes = attributesByTable.getOrDefault(tableEntry.getKey(), Collections.emptyList());
-            tables.overwriteTable(tableEntry.getKey(), columns, pkColumnNames, defaultCharsetName, attributes);
+            String comment = commentsByTable.get(tableEntry.getKey());
+            tables.overwriteTable(tableEntry.getKey(), columns, pkColumnNames, defaultCharsetName, comment, attributes);
         }
 
         if (removeTablesNotFoundInJdbc) {
@@ -1296,6 +1329,10 @@ public class JdbcConnection implements AutoCloseable {
 
     protected boolean isTableType(String tableType) {
         return "TABLE".equals(tableType);
+    }
+
+    protected String readTableComment(ResultSet tableMetadata) throws SQLException {
+        return null;
     }
 
     protected String resolveCatalogName(String catalogName) {
@@ -1407,6 +1444,16 @@ public class JdbcConnection implements AutoCloseable {
     }
 
     /**
+     * The factory that creates the column editors returned by {@link #readTableColumn}. Connectors whose
+     * columns carry additional metadata override this to return the factory from their connector config.
+     *
+     * @return the metadata factory; never {@code null}
+     */
+    protected RelationalMetadataFactory metadataFactory() {
+        return DefaultRelationalMetadataFactory.INSTANCE;
+    }
+
+    /**
      * Returns a {@link ColumnEditor} representing the current record of the given result set of column metadata, if
      * included in column.include.list.
      */
@@ -1416,7 +1463,7 @@ public class JdbcConnection implements AutoCloseable {
 
         final String columnName = columnMetadata.getString(4);
         if (columnFilter == null || columnFilter.matches(tableId.catalog(), tableId.schema(), tableId.table(), columnName)) {
-            ColumnEditor column = Column.editor().name(columnName);
+            ColumnEditor column = metadataFactory().columnEditor().name(columnName);
             column.type(columnMetadata.getString(6));
             column.length(columnMetadata.getInt(7));
             if (columnMetadata.getObject(9) != null) {
@@ -1494,6 +1541,12 @@ public class JdbcConnection implements AutoCloseable {
                 // There is type tableIndexStatistic for these records available but it is unsure whether all databases
                 // behaves the same way, so we simply ignore any record with a columnIndex of 0.
                 if (columnIndex == 0) {
+                    continue;
+                }
+
+                // Some drivers also return non-unique indexes although only unique indexes were requested,
+                // such as the SQL Server driver for columnstore indexes, so these are ignored too.
+                if (rs.getBoolean(4)) {
                     continue;
                 }
 
@@ -1680,21 +1733,52 @@ public class JdbcConnection implements AutoCloseable {
     }
 
     public static <T> T querySingleValue(Connection connection, String queryString, StatementPreparer preparer, ResultSetExtractor<T> extractor) throws SQLException {
-        final PreparedStatement preparedStatement = connection.prepareStatement(queryString);
-        preparer.accept(preparedStatement);
-        try (ResultSet resultSet = preparedStatement.executeQuery()) {
-            if (resultSet.next()) {
-                final T result = extractor.apply(resultSet);
-                if (!resultSet.next()) {
-                    return result;
+        try (PreparedStatement preparedStatement = connection.prepareStatement(queryString)) {
+            preparer.accept(preparedStatement);
+            try (ResultSet resultSet = preparedStatement.executeQuery()) {
+                if (resultSet.next()) {
+                    final T result = extractor.apply(resultSet);
+                    if (!resultSet.next()) {
+                        return result;
+                    }
                 }
+                throw new IllegalStateException("Exactly one result expected.");
             }
-            throw new IllegalStateException("Exactly one result expected.");
         }
     }
 
     public <T extends DataCollectionId> ChunkQueryBuilder<T> chunkQueryBuilder(RelationalDatabaseConnectorConfig connectorConfig) {
         return new DefaultChunkQueryBuilder<T>(connectorConfig, this);
+    }
+
+    /**
+     * Returns a best-effort, constant-time estimate of the number of rows in the given table, typically read from
+     * connector-specific metadata (for example PostgreSQL {@code pg_class.reltuples} or InnoDB
+     * {@code information_schema.tables.table_rows}).
+     * <p>
+     * Used by incremental snapshots to report per-table progress without paying for an exact {@code COUNT}. The
+     * estimate is only meaningful for the whole table, so callers must not use it when a row filter
+     * ({@code additionalConditions}) is present.
+     *
+     * @param tableId the table to estimate
+     * @return the estimated row count, or {@link OptionalLong#empty()} when no estimate source is available
+     */
+    public OptionalLong readRowCountEstimate(TableId tableId) {
+        return OptionalLong.empty();
+    }
+
+    /**
+     * Builds the statement that returns the exact number of rows in the given table.
+     * <p>
+     * The standard {@code COUNT} aggregate returns a 64-bit value on most databases, so the default is adequate.
+     * Dialects whose {@code COUNT} is limited to a 32-bit integer must override this to avoid an overflow on
+     * tables with more than {@link Integer#MAX_VALUE} rows.
+     *
+     * @param tableId the table to count
+     * @return the row count statement, returning the count as the first column of a single row
+     */
+    public String buildSelectRowCount(TableId tableId) {
+        return "SELECT COUNT(1) FROM %s".formatted(quotedTableIdString(tableId));
     }
 
     public String buildSelectWithRowLimits(TableId tableId, int limit, String projection, Optional<String> condition,
@@ -1795,6 +1879,13 @@ public class JdbcConnection implements AutoCloseable {
      */
     public void setQueryColumnValue(PreparedStatement statement, Column column, int pos, Object value) throws SQLException {
         statement.setObject(pos, value);
+    }
+
+    /**
+     * Gets the query bind parameter placeholder based on the column.
+     */
+    public String getQueryParameterPlaceholder(Column column) {
+        return "?";
     }
 
     /**

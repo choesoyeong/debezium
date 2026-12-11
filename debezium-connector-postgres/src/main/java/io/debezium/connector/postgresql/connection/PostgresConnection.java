@@ -13,7 +13,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.time.DateTimeException;
 import java.time.Duration;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -21,6 +25,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
@@ -97,6 +102,7 @@ public class PostgresConnection extends JdbcConnection {
 
     private final TypeRegistry typeRegistry;
     private final PostgresDefaultValueConverter defaultValueConverter;
+    private final boolean includeSchemaComments;
 
     /**
      * Creates a Postgres connection using the supplied configuration.
@@ -105,18 +111,24 @@ public class PostgresConnection extends JdbcConnection {
      *
      * @param config {@link Configuration} instance, may not be null.
      * @param typeRegistry an already-primed {@link TypeRegistry} instance
-     * @param valueConverterBuilder supplies a configured {@link PostgresValueConverter} for a given {@link TypeRegistry}
+     * @param valueConverterBuilder supplies a configured {@link PostgresValueConverter} for a given {@link TypeRegistry};
+     *            may be null when no default value converter is needed, in which case the constructor does not connect
      * @param connectionUsage a symbolic name of the connection to be tracked in monitoring tools
      */
     public PostgresConnection(JdbcConfiguration config, TypeRegistry typeRegistry, PostgresValueConverterBuilder valueConverterBuilder, String connectionUsage) {
-        super(addDefaultSettings(config, connectionUsage), FACTORY, PostgresConnection::validateServerVersion, "\"", "\"");
+        this(config, typeRegistry, valueConverterBuilder, connectionUsage, false);
+    }
 
+    public PostgresConnection(JdbcConfiguration config, TypeRegistry typeRegistry, PostgresValueConverterBuilder valueConverterBuilder, String connectionUsage,
+                              boolean includeSchemaComments) {
+        super(addDefaultSettings(config, connectionUsage), FACTORY, PostgresConnection::validateServerVersion, "\"", "\"");
+        this.includeSchemaComments = includeSchemaComments;
+
+        this.typeRegistry = typeRegistry;
         if (Objects.isNull(typeRegistry) || Objects.isNull(valueConverterBuilder)) {
-            this.typeRegistry = null;
             this.defaultValueConverter = null;
         }
         else {
-            this.typeRegistry = typeRegistry;
             this.defaultValueConverter = initializeAndCloseOnFailure(() -> {
                 final PostgresValueConverter valueConverter = valueConverterBuilder.build(this.typeRegistry);
                 return new PostgresDefaultValueConverter(valueConverter, this.getTimestampUtils(), typeRegistry);
@@ -156,6 +168,7 @@ public class PostgresConnection extends JdbcConnection {
                 FACTORY,
                 PostgresConnection::validateServerVersion,
                 "\"", "\"");
+        this.includeSchemaComments = config.isSchemaCommentsHistoryEnabled();
 
         if (Objects.isNull(typeRegistry)) {
             this.typeRegistry = null;
@@ -339,6 +352,12 @@ public class PostgresConnection extends JdbcConnection {
         final ServerInfo.ReplicationSlot slot = queryForSlot(slotName, database, pluginName,
                 rs -> {
                     if (rs.next()) {
+                        if (isSlotInvalidated(rs)) {
+                            throw new DebeziumException(String.format(
+                                    "Replication slot '%s' has been invalidated by PostgreSQL and cannot be used for streaming. "
+                                            + "Drop the slot and run a new snapshot to resume.",
+                                    slotName));
+                        }
                         boolean active = rs.getBoolean("active");
                         final Lsn confirmedFlushedLsn = parseConfirmedFlushLsn(slotName, pluginName, database, rs);
                         if (confirmedFlushedLsn == null) {
@@ -358,6 +377,24 @@ public class PostgresConnection extends JdbcConnection {
                     }
                 });
         return slot;
+    }
+
+    private static boolean isSlotInvalidated(ResultSet rs) throws SQLException {
+        // wal_status exists from PostgreSQL 13, invalidation_reason from 17; older servers have neither column
+        if (hasColumn(rs, "wal_status") && "lost".equals(rs.getString("wal_status"))) {
+            return true;
+        }
+        return hasColumn(rs, "invalidation_reason") && rs.getString("invalidation_reason") != null;
+    }
+
+    private static boolean hasColumn(ResultSet rs, String column) {
+        try {
+            rs.findColumn(column);
+            return true;
+        }
+        catch (SQLException e) {
+            return false;
+        }
     }
 
     /**
@@ -690,6 +727,11 @@ public class PostgresConnection extends JdbcConnection {
         return doReadTableColumn(columnMetadata, tableId, columnFilter);
     }
 
+    @Override
+    protected String readTableComment(ResultSet tableMetadata) throws SQLException {
+        return includeSchemaComments ? tableMetadata.getString(5) : null;
+    }
+
     public Optional<Column> readColumnForDecoder(ResultSet columnMetadata, TableId tableId, Tables.ColumnNameFilter columnNameFilter)
             throws SQLException {
         return doReadTableColumn(columnMetadata, tableId, columnNameFilter).map(ColumnEditor::create);
@@ -711,6 +753,9 @@ public class PostgresConnection extends JdbcConnection {
             }
 
             column.optional(isNullable(columnMetadata.getInt(11)));
+            if (includeSchemaComments) {
+                column.comment(columnMetadata.getString(12));
+            }
             column.position(columnMetadata.getInt(17));
             column.autoIncremented("YES".equalsIgnoreCase(columnMetadata.getString(23)));
 
@@ -846,11 +891,67 @@ public class PostgresConnection extends JdbcConnection {
                 case PgOid.TIMETZ:
                     // In order to guarantee that we resolve TIMETZ columns with proper microsecond precision,
                     // read the column as a string instead and then re-parse inside the converter.
-                case PgOid.TIMESTAMP:
-                case PgOid.TIMESTAMPTZ:
-                    // Read as string to avoid java.sql.Timestamp's Julian-Gregorian calendar conversion
-                    // which corrupts dates before 1582-10-15 (PostgreSQL uses proleptic Gregorian).
                     return rs.getString(columnIndex);
+                case PgOid.DATE:
+                    // Read as LocalDate so that the era survives. java.sql.Date carries no era, so a date
+                    // stored as BC would arrive as the same day AD. LocalDate is a proleptic ISO type and
+                    // never passes through java.sql.Date's Calendar.
+                    final LocalDate localDate;
+                    try {
+                        localDate = rs.getObject(columnIndex, LocalDate.class);
+                    }
+                    catch (DateTimeException e) {
+                        // pgjdbc validates the date against the year-of-era before applying BC, so February 29
+                        // of a BC leap year (1 BC, 5 BC, ...) is rejected; the converters parse the text form correctly
+                        return rs.getString(columnIndex);
+                    }
+                    // The driver maps infinity to LocalDate.MAX/MIN; emit the connector's own sentinels, as streaming does
+                    if (LocalDate.MAX.equals(localDate)) {
+                        return PostgresValueConverter.POSITIVE_INFINITY_LOCAL_DATE;
+                    }
+                    if (LocalDate.MIN.equals(localDate)) {
+                        return PostgresValueConverter.NEGATIVE_INFINITY_LOCAL_DATE;
+                    }
+                    return localDate;
+                case PgOid.TIMESTAMP:
+                    // Read as LocalDateTime rather than java.sql.Timestamp, whose Julian-Gregorian calendar conversion
+                    // corrupts dates before 1582-10-15 (PostgreSQL uses proleptic Gregorian). The driver parses the
+                    // value natively, which is considerably cheaper than re-parsing its text form in the converter.
+                    final LocalDateTime localDateTime;
+                    try {
+                        localDateTime = rs.getObject(columnIndex, LocalDateTime.class);
+                    }
+                    catch (DateTimeException e) {
+                        // pgjdbc validates the date against the year-of-era before applying BC, so February 29
+                        // of a BC leap year (1 BC, 5 BC, ...) is rejected; the converters parse the text form correctly
+                        return rs.getString(columnIndex);
+                    }
+                    // The driver maps infinity to LocalDateTime.MAX/MIN; the converters expect the connector's own sentinels
+                    if (LocalDateTime.MAX.equals(localDateTime)) {
+                        return PostgresValueConverter.POSITIVE_INFINITY_LOCAL_DATE_TIME;
+                    }
+                    if (LocalDateTime.MIN.equals(localDateTime)) {
+                        return PostgresValueConverter.NEGATIVE_INFINITY_LOCAL_DATE_TIME;
+                    }
+                    return localDateTime;
+                case PgOid.TIMESTAMPTZ:
+                    // Read as OffsetDateTime for the same reasons as TIMESTAMP; the driver normalizes it to UTC
+                    final OffsetDateTime offsetDateTime;
+                    try {
+                        offsetDateTime = rs.getObject(columnIndex, OffsetDateTime.class);
+                    }
+                    catch (DateTimeException e) {
+                        // Same BC leap day limitation as TIMESTAMP
+                        return rs.getString(columnIndex);
+                    }
+                    // The driver maps infinity to OffsetDateTime.MAX/MIN; the converters expect the connector's own sentinels
+                    if (OffsetDateTime.MAX.equals(offsetDateTime)) {
+                        return PostgresValueConverter.POSITIVE_INFINITY_OFFSET_DATE_TIME;
+                    }
+                    if (OffsetDateTime.MIN.equals(offsetDateTime)) {
+                        return PostgresValueConverter.NEGATIVE_INFINITY_OFFSET_DATE_TIME;
+                    }
+                    return offsetDateTime;
                 default:
                     Object x = rs.getObject(columnIndex);
                     if (x != null) {
@@ -903,6 +1004,31 @@ public class PostgresConnection extends JdbcConnection {
     public <T extends DataCollectionId> ChunkQueryBuilder<T> chunkQueryBuilder(RelationalDatabaseConnectorConfig connectorConfig) {
         // PostgreSQL definitely must use row value constructors in order to yield optimal results. See DBZ-5071.
         return new RowValueConstructorChunkQueryBuilder<>(connectorConfig, this);
+    }
+
+    @Override
+    public OptionalLong readRowCountEstimate(TableId tableId) {
+        // pg_class.reltuples is a planner estimate maintained by ANALYZE/autovacuum; -1 means "unknown" (never analyzed).
+        final String query = "SELECT c.reltuples::bigint FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                + "WHERE n.nspname = ? AND c.relname = ?";
+        try {
+            return prepareQueryAndMap(query,
+                    statement -> {
+                        statement.setString(1, tableId.schema());
+                        statement.setString(2, tableId.table());
+                    },
+                    rs -> {
+                        if (rs.next()) {
+                            final long estimate = rs.getLong(1);
+                            return estimate >= 0 ? OptionalLong.of(estimate) : OptionalLong.empty();
+                        }
+                        return OptionalLong.empty();
+                    });
+        }
+        catch (SQLException e) {
+            LOGGER.warn("Unable to read row count estimate for table '{}' from pg_class; incremental snapshot will fall back to an exact count", tableId, e);
+            return OptionalLong.empty();
+        }
     }
 
     @Override
@@ -988,6 +1114,31 @@ public class PostgresConnection extends JdbcConnection {
         }
         catch (SQLException e) {
             LOGGER.error("Failed to read column metadata for '{}.{}'", tableId.schema(), tableId.table());
+            throw e;
+        }
+    }
+
+    public String getTableCommentForDecoder(TableId tableId) throws SQLException {
+        if (!includeSchemaComments) {
+            return null;
+        }
+
+        try {
+            final DatabaseMetaData databaseMetaData = connection().getMetaData();
+            final String schemaNamePattern = createPatternFromName(tableId.schema(), databaseMetaData.getSearchStringEscape());
+            final String tableNamePattern = createPatternFromName(tableId.table(), databaseMetaData.getSearchStringEscape());
+
+            try (ResultSet tableMetadata = databaseMetaData.getTables(null, schemaNamePattern, tableNamePattern, supportedTableTypes())) {
+                while (tableMetadata.next()) {
+                    if (isTableType(tableMetadata.getString(4))) {
+                        return readTableComment(tableMetadata);
+                    }
+                }
+            }
+            return null;
+        }
+        catch (SQLException e) {
+            LOGGER.error("Failed to read table comment metadata for '{}.{}'", tableId.schema(), tableId.table());
             throw e;
         }
     }

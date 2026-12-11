@@ -46,6 +46,7 @@ import io.debezium.connector.base.QueueProviderServiceProvider;
 import io.debezium.converters.custom.CustomConverterServiceProvider;
 import io.debezium.data.Envelope;
 import io.debezium.function.LogPositionValidator;
+import io.debezium.jdbc.JdbcConnection;
 import io.debezium.openlineage.DebeziumOpenLineageEmitter;
 import io.debezium.pipeline.ChangeEventSourceCoordinator;
 import io.debezium.pipeline.DataChangeEvent;
@@ -58,6 +59,10 @@ import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.spi.Offsets;
 import io.debezium.pipeline.spi.Partition;
 import io.debezium.processors.PostProcessorRegistryServiceProvider;
+import io.debezium.relational.RelationalDatabaseConnectorConfig;
+import io.debezium.relational.SignalDataCollectionValidationRequest;
+import io.debezium.relational.SignalDataCollectionValidationResult;
+import io.debezium.relational.SignalDataCollectionValidator;
 import io.debezium.schema.DatabaseSchema;
 import io.debezium.schema.HistorizedDatabaseSchema;
 import io.debezium.service.spi.ServiceRegistry;
@@ -170,6 +175,14 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
         }
     }
 
+    protected void validateSignalDataCollection(RelationalDatabaseConnectorConfig connectorConfig, JdbcConnection connection) {
+        SignalDataCollectionValidationResult result = SignalDataCollectionValidator.validate(
+                SignalDataCollectionValidationRequest.forConnector(connectorConfig, rawValue -> connection));
+        if (!result.isValid()) {
+            throw new DebeziumException(String.join("; ", result.errors()));
+        }
+    }
+
     public boolean isLogPositionAvailable(LogPositionValidator logPositionValidator, Partition partition, OffsetContext offsetContext, CommonConnectorConfig config) {
 
         if (logPositionValidator == null) {
@@ -202,6 +215,8 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
     private final Map<Map<String, ?>, Map<String, ?>> lastOffsets = new HashMap<>();
 
     private Duration retriableRestartWait;
+    private int maxRestartRetries;
+    private int restartRetries;
 
     private final ElapsedTimeStrategy pollOutputDelay;
 
@@ -268,6 +283,8 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
                     DebeziumTaskState.INITIAL);
 
             retriableRestartWait = config.getDuration(CommonConnectorConfig.RETRIABLE_RESTART_WAIT, ChronoUnit.MILLIS);
+            maxRestartRetries = config.getInteger(CommonConnectorConfig.MAX_RETRIES_ON_ERROR);
+            restartRetries = 0;
             // need to reset the delay or you only get one delayed restart
             restartDelay = null;
             if (!config.validateAndRecord(getAllConfigurationFields(), LOGGER::error)) {
@@ -293,6 +310,12 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
             }
             catch (RetriableException e) {
                 LOGGER.warn("Failed to start connector, will re-attempt during polling.", e);
+                try {
+                    doStop();
+                }
+                catch (RuntimeException cleanupException) {
+                    LOGGER.warn("Failed to clean up connector after unsuccessful start; restart will still be attempted.", cleanupException);
+                }
                 restartDelay = ElapsedTimeStrategy.constant(Clock.system(), retriableRestartWait);
                 setTaskState(DebeziumTaskState.RESTARTING);
             }
@@ -482,13 +505,24 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
 
                 // we're in restart mode... check if it's time to restart
                 if (restartDelay.hasElapsed()) {
-                    LOGGER.info("Attempting to restart task.");
-                    preStart(config);
-                    this.coordinator = start(config);
-                    LOGGER.info("Successfully restarted task");
-                    restartDelay = null;
-                    setTaskState(DebeziumTaskState.RUNNING);
-                    result = true;
+                    try {
+                        LOGGER.info("Attempting to restart task.");
+                        preStart(config);
+                        this.coordinator = start(config);
+                        LOGGER.info("Successfully restarted task");
+                        restartDelay = null;
+                        restartRetries = 0;
+                        setTaskState(DebeziumTaskState.RUNNING);
+                        result = true;
+                    }
+                    catch (RetriableException e) {
+                        restartRetries++;
+                        if (!hasMoreRestartRetries()) {
+                            throw new DebeziumException("The maximum number of restart retries has been reached", e);
+                        }
+                        LOGGER.warn("Failed to restart connector, will re-attempt during next polling.", e);
+                        stop(true);
+                    }
                 }
                 else {
                     LOGGER.info("Awaiting end of restart backoff period after a retriable error");
@@ -525,9 +559,10 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
                 LOGGER.warn("Going to restart connector after {} sec. after a retriable exception", retriableRestartWait.getSeconds());
             }
             else {
-                LOGGER.info("Stopping down connector");
+                LOGGER.info("Stopping connector");
             }
 
+            Throwable shutdownFailure = null;
             try {
                 if (coordinator != null) {
                     coordinator.stop();
@@ -537,10 +572,27 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
             catch (InterruptedException e) {
                 Thread.interrupted();
                 LOGGER.error("Interrupted while stopping coordinator", e);
-                throw new ConnectException("Interrupted while stopping coordinator, failing the task");
+                final var exception = new ConnectException("Interrupted while stopping coordinator, failing the task", e);
+                shutdownFailure = exception;
+                throw exception;
             }
-
-            doStop();
+            catch (RuntimeException | Error e) {
+                shutdownFailure = e;
+                throw e;
+            }
+            finally {
+                try {
+                    doStop();
+                }
+                catch (RuntimeException | Error cleanupFailure) {
+                    if (shutdownFailure == null) {
+                        throw cleanupFailure;
+                    }
+                    if (shutdownFailure != cleanupFailure) {
+                        shutdownFailure.addSuppressed(cleanupFailure);
+                    }
+                }
+            }
 
             if (restart) {
                 setTaskState(DebeziumTaskState.RESTARTING);
@@ -560,6 +612,9 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
         }
     }
 
+    /**
+     * Releases connector-specific resources, including when coordinator shutdown fails.
+     */
     protected abstract void doStop();
 
     @Override
@@ -687,5 +742,16 @@ public abstract class BaseSourceTask<P extends Partition, O extends OffsetContex
         serviceRegistry.registerServiceProvider(new CustomConverterServiceProvider());
         serviceRegistry.registerServiceProvider(new QueueProviderServiceProvider());
         serviceRegistry.registerServiceProvider(new OffsetActivityMonitorServiceProvider());
+    }
+
+    private boolean hasMoreRestartRetries() {
+        if (maxRestartRetries == ErrorHandler.RETRIES_UNLIMITED || restartRetries < maxRestartRetries) {
+            restartRetries++;
+            LOGGER.warn("Restart retry {} of {} will be attempted", restartRetries,
+                    maxRestartRetries == ErrorHandler.RETRIES_UNLIMITED ? "unlimited" : maxRestartRetries);
+            return true;
+        }
+        LOGGER.error("The maximum number of {} restart retries has been attempted", maxRestartRetries);
+        return false;
     }
 }

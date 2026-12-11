@@ -10,6 +10,7 @@ import static io.debezium.config.CommonConnectorConfig.EventConvertingFailureHan
 import java.io.IOException;
 import java.io.Serializable;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.ByteOrder;
 import java.nio.charset.Charset;
 import java.nio.charset.IllegalCharsetNameException;
@@ -89,7 +90,7 @@ import io.debezium.util.Strings;
 public abstract class BinlogValueConverters extends JdbcValueConverters {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(BinlogValueConverters.class);
-    private static final Logger INVALID_VALUE_LOGGER = LoggerFactory.getLogger(BinlogValueConverters.class.getName() + ".invalid_value");
+    private static final Logger INVALID_VALUE_LOGGER = LoggerFactory.getLogger(LOGGER.getName() + ".invalid_value");
 
     /**
      * Marker value indicating an unavailable column value, e.g. when the database
@@ -360,7 +361,7 @@ public abstract class BinlogValueConverters extends JdbcValueConverters {
     protected Object convertTinyInt(Column column, Field fieldDefn, Object data) {
         // Allows decimal default values for tinyint columns
         if (data instanceof String) {
-            data = Math.round(Double.parseDouble((String) data));
+            data = new BigDecimal((String) data).setScale(0, RoundingMode.HALF_UP);
         }
         return super.convertTinyInt(column, fieldDefn, data);
     }
@@ -369,7 +370,7 @@ public abstract class BinlogValueConverters extends JdbcValueConverters {
     protected Object convertSmallInt(Column column, Field fieldDefn, Object data) {
         // Allows decimal default values for smallint columns
         if (data instanceof String) {
-            data = Math.round(Double.parseDouble((String) data));
+            data = new BigDecimal((String) data).setScale(0, RoundingMode.HALF_UP);
         }
         return super.convertSmallInt(column, fieldDefn, data);
     }
@@ -378,7 +379,7 @@ public abstract class BinlogValueConverters extends JdbcValueConverters {
     protected Object convertInteger(Column column, Field fieldDefn, Object data) {
         // Allows decimal default values for integer columns
         if (data instanceof String) {
-            data = Math.round(Double.parseDouble((String) data));
+            data = new BigDecimal((String) data).setScale(0, RoundingMode.HALF_UP);
         }
         return super.convertInteger(column, fieldDefn, data);
     }
@@ -387,7 +388,7 @@ public abstract class BinlogValueConverters extends JdbcValueConverters {
     protected Object convertBigInt(Column column, Field fieldDefn, Object data) {
         // Allows decimal default values for bigint columns
         if (data instanceof String) {
-            data = Math.round(Double.parseDouble((String) data));
+            data = new BigDecimal((String) data).setScale(0, RoundingMode.HALF_UP);
         }
         return super.convertBigInt(column, fieldDefn, data);
     }
@@ -514,7 +515,7 @@ public abstract class BinlogValueConverters extends JdbcValueConverters {
 
     /**
      * Converts a value object for a {@code YEAR}, which appear in the binlog as an integer though returns from
-     * the the JDBC driver as either a short or a {@link java.sql.Date}.
+     * the JDBC driver as either a short or a {@link java.sql.Date}.
      *
      * @param column the column definition describing the {@code data} value; never null
      * @param fieldDefn the field definition; never null

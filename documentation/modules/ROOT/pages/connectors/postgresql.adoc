@@ -12,7 +12,7 @@
 :connector-name: PostgreSQL
 :include-list-example: public.inventory
 :collection-container: schema
-:supports-skipping-unchanged-events:
+:unchanged-events-metric-note:
 
 ifdef::community[]
 
@@ -255,6 +255,12 @@ endif::community[]
 |===
 
 // Type: concept
+[id="debezium-postgresql-chunk-based-parallel-snapshots"]
+=== Chunk-based parallel snapshots
+
+include::{partialsdir}/modules/all-connectors/con-connector-chunk-based-parallel-snapshots.adoc[leveloffset=+3]
+
+// Type: concept
 // ModuleID: debezium-postgresql-ad-hoc-snapshots
 [id="postgresql-ad-hoc-snapshots"]
 === Ad hoc snapshots
@@ -266,13 +272,48 @@ include::{partialsdir}/modules/all-connectors/con-connector-ad-hoc-snapshots.ado
 [id="postgresql-incremental-snapshots"]
 === Incremental snapshots
 
-include::{partialsdir}/modules/all-connectors/con-connector-incremental-snapshot.adoc[leveloffset=+1]
+include::{partialsdir}/modules/all-connectors/con-connector-incremental-snapshot.adoc[leveloffset=+1,tags=incremental-snapshots-abstract]
 
 [WARNING]
 ====
 The {prodname} connector for PostgreSQL does not support schema changes while an incremental snapshot is running.
 If a schema change is performed _before_ the incremental snapshot start but _after_ sending the signal then passthrough config option `database.autosave` is set to `conservative` to correctly process the schema change.
 ====
+
+// Type: concept
+// ModuleID: debezium-postgresql-incremental-snapshot-overview
+[id="postgresql-incremental-snapshot-overview"]
+==== Overview of incremental snapshots
+
+include::{partialsdir}/modules/all-connectors/con-connector-incremental-snapshot.adoc[leveloffset=+1,tags=incremental-snapshots-overview]
+
+// Type: concept
+// ModuleID: debezium-postgresql-incremental-snapshot-process
+[id="postgresql-incremental-snapshot-process"]
+==== Incremental snapshot process
+
+include::{partialsdir}/modules/all-connectors/con-connector-incremental-snapshot.adoc[leveloffset=+1,tags=incremental-snapshots-process]
+
+// Type: concept
+// ModuleID: debezium-postgresql-incremental-snapshot-collisions
+[id="postgresql-incremental-snapshot-collisions"]
+==== How {prodname} resolves collisions among records with the same primary key
+
+include::{partialsdir}/modules/all-connectors/con-connector-incremental-snapshot.adoc[leveloffset=+1,tags=incremental-snapshots-collisions]
+
+// Type: concept
+// ModuleID: debezium-postgresql-incremental-snapshot-snapshot-window
+[id="postgresql-incremental-snapshot-snapshot-window"]
+==== Snapshot window
+
+include::{partialsdir}/modules/all-connectors/con-connector-incremental-snapshot.adoc[leveloffset=+1,tags=incremental-snapshots-snapshot-window]
+
+// Type: concept
+// ModuleID: debezium-postgresql-incremental-snapshot-initiation-methods
+[id="postgresql-incremental-snapshot-initiation-methods"]
+==== Methods for initiating an incremental snapshot
+
+include::{partialsdir}/modules/all-connectors/con-connector-incremental-snapshot.adoc[leveloffset=+1,tags=incremental-snapshots-initiation-methods]
 
 // Type: procedure
 [id="postgresql-triggering-an-incremental-snapshot"]
@@ -1455,6 +1496,7 @@ Details are in the following sections:
 
 * xref:postgresql-basic-types[]
 * xref:postgresql-temporal-types[]
+* xref:postgresql-date-type[]
 * xref:postgresql-timestamp-type[]
 * xref:postgresql-decimal-types[]
 * xref:postgresql-hstore-type[]
@@ -1696,6 +1738,14 @@ The following sections describe these mappings:
 * xref:postgresql-time-precision-mode-microseconds[`time.precision.mode=microseconds`]
 * xref:postgresql-time-precision-mode-nanoseconds[`time.precision.mode=nanoseconds`]
 * xref:postgresql-time-precision-mode-structured[`time.precision.mode=structured`]
+
+Temporal array columns inherit the same type mapping as the corresponding scalar temporal columns.
+The connector applies the scalar mapping rules to each array element, including any declared fractional-second precision.
+
+For example, when `time.precision.mode` is set to `adaptive`, the connector maps scalar `TIME(3)` columns to `io.debezium.time.Time` and emits a `TIME(3)[]` column as an `ARRAY` of `io.debezium.time.Time` values.
+Similarly, because scalar `TIME` columns map to `io.debezium.time.MicroTime`, the connector emits a `TIME[]` column as an `ARRAY` of `io.debezium.time.MicroTime` values.
+
+The connector uses the same mappings for both snapshot and streaming events, regardless of the logical decoding plug-in that is in use.
 
 [[postgresql-time-precision-mode-adaptive]]
 .`time.precision.mode=adaptive`
@@ -1994,6 +2044,40 @@ Contains signed `years`, `months`, `days`, `hours`, `minutes`, `seconds`, `nanos
 
 |===
 
+
+[id="postgresql-date-type"]
+=== DATE type
+
+PostgreSQL supports `infinity` and `-infinity` values in `DATE` columns.
+Only the `structured` precision mode can represent infinity directly, so in every other `time.precision.mode`, the connector converts these values to a specific sentinel value.
+The sentinel values are the dates `+5877611-06-21` and `-5877611-06-22`, which lie outside the range of dates that PostgreSQL itself supports (4713 BC to 5874897 AD), so they cannot be mistaken for a stored date.
+The connector emits the same value for a scalar `DATE` and for a `DATE[]` element, and in snapshots and in streaming, with either logical decoding plug-in.
+
+The following table shows the value that the connector emits for each `time.precision.mode` setting:
+
+[cols="30%a,35%a,35%a",options="header"]
+|===
+|`time.precision.mode`
+|`infinity`
+|`-infinity`
+
+|`adaptive`, `adaptive_time_microseconds`, `microseconds`, `nanoseconds` (`io.debezium.time.Date`)
+|`2146033979`
+|`-2147472691`
+
+|`connect` (`org.apache.kafka.connect.data.Date`)
+|`185417335785600000` milliseconds since the epoch
+|`-185541640502400000` milliseconds since the epoch
+
+|`isostring` (`io.debezium.time.IsoDate`)
+|`+5877611-06-21Z`
+|`-5877611-06-22Z`
+
+|`structured` (`io.debezium.time.StructuredDate`)
+|`specialValue` is `POSITIVE_INFINITY`
+|`specialValue` is `NEGATIVE_INFINITY`
+
+|===
 
 [id="postgresql-timestamp-type"]
 === TIMESTAMP type
@@ -2326,6 +2410,11 @@ Most common data types are supported, including the following:
 * Temporal types (`DATE`, `TIME`, `INTERVAL`, `TIMESTAMP`, `TIMESTAMPTZ`)
 * `JSON`, `JSONB`, `XML`
 * `UUID`
+* `TEXT[]` and `VARCHAR[]` (plain array literals only, see below)
+
+For `TEXT[]` and `VARCHAR[]` columns, only a plain array literal such as `'{}'` or `'{a,b}'` is propagated; defaults written in the `ARRAY[...]` form, or literals that contain quoted, escaped, nested, or `NULL` elements, are not propagated.
+An empty array default becomes a regular Avro field default.
+A non-empty array default is kept only as the `connect.default` schema parameter, because Avro drops it as a field default (link:https://issues.apache.org/jira/browse/AVRO-3649[AVRO-3649]), so a schema registry with `BACKWARD` compatibility can still reject such a schema change, and the default is not restored correctly when the schema is read back through the Avro converter.
 
 Note that for temporal types, parsing of the default value is provided by PostgreSQL libraries; therefore, any string representation which is normally supported by PostgreSQL should also be supported by the connector.
 
@@ -3424,14 +3513,6 @@ Set this parameter on the primary server to specify the physical replication slo
 |`no_validation`
 |Specifies how the connector handles mismatches between the stored offset LSN and the replication slot's confirmed flush LSN when the connector starts.
 
-[IMPORTANT]
-====
-The `offset.mismatch.strategy` property is a Technology Preview feature.
-Technology Preview features are not supported with Red{nbsp}Hat production service level agreements (SLAs) and might not be functionally complete.
-Red{nbsp}Hat does not recommend using them in production.
-These features provide early access to upcoming product features, enabling customers to test functionality and provide feedback during the development process.
-For more information about the support scope of Red{nbsp}Hat Technology Preview features, see link:https://access.redhat.com/support/offerings/techpreview/[Technology Preview Features Support Scope].
-====
 This property replaces the deprecated `internal.slot.seek.to.known.offset.on.start` boolean property.
 
 A mismatch can occur in several scenarios:
@@ -3539,6 +3620,14 @@ If you include this property in the configuration, do not also set the `schema.e
 
 *Performance note:* {prodname} uses `schema.include.list` (and `schema.exclude.list`) to restrict which PostgreSQL custom types are pre-loaded into memory at startup, reducing heap usage in databases with many schemas or custom types (for example, multi-tenant deployments).
 The built-in system schemas `pg_catalog` and `information_schema` are always pre-loaded.
+
+|[[postgresql-property-include-schema-comments]]<<postgresql-property-include-schema-comments, `+include.schema.comments+`>>
+|`false`
+|Specifies whether the connector includes PostgreSQL table and column comments in its relational schema metadata.
+Column comments are also included in the `doc` attribute of the corresponding field schema.
+Comments are captured during snapshots and schema refreshes.
+Because a standalone `COMMENT ON` statement does not produce a WAL event, the connector does not capture the updated comment until a subsequent schema refresh occurs.
+Enabling this option can increase the connector's memory usage if the database contains many comments or comments that are large.
 
 |[[postgresql-property-schema-exclude-list]]<<postgresql-property-schema-exclude-list, `+schema.exclude.list+`>>
 |No default
@@ -4237,7 +4326,7 @@ Secondary properties::
 For each table that you list in the main property, you must define a corresponding `snapshot.select.statement.overrides._<schemaName>_._<tableName>_` property that specifies the custom `SELECT` statement to run during the snapshot.
 The `SELECT` statement determines which rows from the table to include in the snapshot.
 +
-For example, to specify a SELECT statement for the `customer.orders` table, add the following property:
+For example, to specify a SELECT statement for the `customers.orders` table, add the following property:
 +
 `snapshot.select.statement.overrides.customers.orders`
 +
@@ -4250,8 +4339,8 @@ Example configuration::
 The following example shows how to configure the `snapshot.select.statement.overrides` property to perform a snapshot of the `customers.orders` table that includes only records that are not soft-deleted; that is, the value of the soft-delete field, `delete_flag`, is set to `0`.
 ====
 ----
-"snapshot.select.statement.overrides": "customer.orders",
-"snapshot.select.statement.overrides.customer.orders": "SELECT * FROM customers.orders WHERE delete_flag = 0 ORDER BY id DESC"
+"snapshot.select.statement.overrides": "customers.orders",
+"snapshot.select.statement.overrides.customers.orders": "SELECT * FROM customers.orders WHERE delete_flag = 0 ORDER BY id DESC"
 ----
 ====
 
@@ -4436,12 +4525,20 @@ For example to request the publisher to send all changes, that is, changes that 
 |`__debezium_unavailable_value`
 |Specifies the constant that the connector provides to indicate that the original value is a toasted value that is not provided by the database.
 If the setting of `unavailable.value.placeholder` starts with the `hex:` prefix it is expected that the rest of the string represents hexadecimally encoded octets.
+If the rest of the string is not an even number of hexadecimal characters, the connector configuration fails validation.
 For more information, see xref:postgresql-toasted-values[toasted values].
 
 |[[postgresql-property-provide-transaction-metadata]]<<postgresql-property-provide-transaction-metadata, `+provide.transaction.metadata+`>>
 |`false`
 |Determines whether the connector generates events with transaction boundaries and enriches change event envelopes with transaction metadata.
 Specify `true` if you want the connector to do this.
+For more information, see xref:postgresql-transaction-metadata[Transaction metadata].
+
+|[[postgresql-property-transaction-metadata-factory]]<<postgresql-property-transaction-metadata-factory, `+transaction.metadata.factory+`>>
+|`io.debezium.pipeline.txmetadata.DefaultTransactionMetadataFactory`
+|Determines the class that the connector uses to track transaction context and build the data structures and schemas to represent transactions.
+The class must implement `io.debezium.pipeline.txmetadata.spi.TransactionMetadataFactory`.
+A custom factory can provide its own transaction context, which the connector stores in and restores from the connector offsets, so that the context can keep additional per-transaction state across connector restarts.
 For more information, see xref:postgresql-transaction-metadata[Transaction metadata].
 
 |[[postgresql-property-publish-via-partition-root]]<<postgresql-property-publish-via-partition-root, `+publish.via.partition.root+`>>
@@ -4498,18 +4595,12 @@ Use this mode to prevent WAL growth on low-activity databases where monitored ta
 NOTE: When using `connector_and_driver` mode, the JDBC driver's keep-alive mechanism can flush the server-reported keep-alive LSN, which may advance the replication slot beyond the stored offset when non-monitored WAL activity occurs.
 If you use a persistent offset store, configure xref:postgresql-property-offset-mismatch-strategy[`offset.mismatch.strategy`] to `trust_slot` or `trust_greater_lsn` to enable automatic recovery.
 +
-NOTE: Because `connector_and_driver` mode requires periodic opportunities to propagate LSNs to Kafka, when xref:postgresql-property-heartbeat-interval-ms[`heartbeat.interval.ms`] = 0 and
-xref:postgresql-property-provide-transaction-metadata[`provide.transaction.metadata`] = false, the connector internally sets xref:postgresql-property-heartbeat-interval-ms[`heartbeat.interval.ms`] to 600000 (10 minutes).
+NOTE: Because `connector_and_driver` mode requires periodic opportunities to propagate LSNs to Kafka, when xref:postgresql-property-heartbeat-interval-ms[`heartbeat.interval.ms`] is set to `0` and
+xref:postgresql-property-provide-transaction-metadata[`provide.transaction.metadata`] is set to `false`, the connector internally sets xref:postgresql-property-heartbeat-interval-ms[`heartbeat.interval.ms`] to 600000 (10 minutes).
+ifdef::community[]
 +
-[IMPORTANT]
-====
-The `connector_and_driver` mode is a Technology Preview feature.
-Technology Preview features are not supported with Red{nbsp}Hat production service level agreements (SLAs) and might not be functionally complete.
-Red Hat does not recommend using them in production.
-These features provide early access to upcoming product features, enabling customers to test functionality and provide feedback during the development process.
-For more information about the support scope of Red{nbsp}Hat Technology Preview features, see link:https://access.redhat.com/support/offerings/techpreview/[Technology Preview Features Support Scope].
 If you use an ephemeral offset store such as `org.apache.kafka.connect.storage.MemoryOffsetBackingStore`, no additional configuration is needed because the connector always defers to the replication slot position on startup.
-====
+endif::community[]
 
 |[[postgresql-property-lsn-flush-timeout-action]]<<postgresql-property-lsn-flush-timeout-action, `+lsn.flush.timeout.action+`>>
 |`fail`
@@ -4535,6 +4626,13 @@ If the operation does not complete within the specified interval, the connector 
 |10000 (10 seconds)
 |The number of milliseconds to wait before restarting a connector after a retriable error occurs.
 
+|[[postgresql-property-table-filter-excluded-cache-size]]<<postgresql-property-table-filter-excluded-cache-size, `+table.filter.excluded.cache.size+`>>
+|`0`
+|The maximum number of excluded tables whose filter decision the connector caches.
+The connector asks the table filter about every table on the server, for example during a snapshot, and by default remembers all of the answers, which takes memory in proportion to the number of excluded tables.
+Set a positive value to bound the cache: beyond it, the least recently used decisions are evicted and evaluated again when needed.
+The default value `0` does not evict anything.
+
 |[[postgresql-property-skipped-operations]]<<postgresql-property-skipped-operations, `+skipped.operations+`>>
 |`t`
 |A comma-separated list of the operation types that you want the connector to skip during streaming.
@@ -4558,6 +4656,18 @@ The collection name is case-sensitive.
 Use the following format to specify the collection name:
 
 `_<schemaName>_._<tableName>_`
+
+|[[postgresql-property-signal-data-collection-validation-enabled]]<<postgresql-property-signal-data-collection-validation-enabled,`+signal.data.collection.validation.enabled+`>>
+|`false`
+|Specifies whether the connector validates the configured `signal.data.collection` when the connector starts.
+When set to `true`, the connector reports a problem and fails to start if any of the following checks do not pass:
+
+* The signal data collection exists.
+* The value uses the expected fully-qualified format.
+* The collection has exactly three columns after `column.include.list` or `column.exclude.list` filtering is applied.
+* When the `insert_delete` incremental snapshot watermarking strategy is used, the first column is named `id`.
+
+Because enabling this option can prevent a connector from starting even if its signal table worked previously, for example, a table that has an extra column that is not excluded by filtering, review your signal table configuration before you set the value to `true`.
 
 |[[postgresql-property-signal-enabled-channels]]<<postgresql-property-signal-enabled-channels, `+signal.enabled.channels+`>>
 |source
@@ -4661,24 +4771,78 @@ For example, if the topic prefix is `fulfillment`, the default topic name is `fu
 |[[postgresql-property-snapshot-max-threads]]<<postgresql-property-snapshot-max-threads, `snapshot.max.threads`>>
 |`1`
 |Specifies the number of threads that the connector uses when performing an initial snapshot.
-To enable parallel initial snapshots, set the property to a value greater than 1.
-In a parallel initial snapshot, the connector processes multiple tables concurrently.
+The value must be a positive integer greater than or equal to `1`.
+When set to a value greater than `1`, the connector performs a parallel snapshot by dividing each table into chunks based on primary key ranges and processing the chunks concurrently across all available threads.
+
+ifdef::product[]
+[IMPORTANT]
+====
+Chunk-based parallel snapshotting is a Technology Preview feature.
+Technology Preview features are not supported with Red{nbsp}Hat production service level agreements (SLAs) and might not be functionally complete.
+Red{nbsp}Hat does not recommend using them in production.
+These features provide early access to upcoming product features, enabling customers to test functionality and provide feedback during the development process.
+For more information about the support scope of Red{nbsp}Hat Technology Preview features, see link:https://access.redhat.com/support/offerings/techpreview/[Technology Preview Features Support Scope].
+====
+endif::product[]
 
 [NOTE]
 ====
-When you enable parallel initial snapshots, the threads that perform each table snapshot can require varying times to complete their work.
-If a snapshot for one table requires significantly more time to complete than the snapshots for other tables, threads that have completed their work sit idle.
-In some environments, a network device such as a load balancer or firewall, terminates connections that remain idle for an extended interval.
-After the snapshot completes, the connector is unable to close the connection, resulting in an exception, and an incomplete snapshot, even in cases where the connector successfully transmitted all snapshot data.
-
-If you experience this problem, revert the value of `snapshot.max.threads` to `1`, and retry the snapshot.
+Tables without a primary key, and tables that use snapshot select overrides, are processed as a single chunk and fall back to single-threaded snapshotting.
 ====
+
+|[[postgresql-property-snapshot-max-threads-multiplier]]<<postgresql-property-snapshot-max-threads-multiplier, `+snapshot.max.threads.multiplier+`>>
+|`1`
+|A global multiplier that controls the number of chunks created per table during a parallel snapshot.
+By default, {prodname} creates one chunk per thread.
+A higher value causes the connector to create more, smaller chunks per table when running a snapshot.
+Smaller chunks keep threads more evenly loaded.
+For example, with 4 threads and a multiplier of `2`, {prodname} creates 8 chunks instead of 4.
+
+To override the multiplier for a specific table, set `snapshot.max.threads.multiplier.<fully_qualified_table_name>` to the desired value.
+
+[TIP]
+====
+Increasing the number of threads is generally more effective for improving snapshot throughput than increasing the multiplier.
+====
+
+ifdef::product[]
+[IMPORTANT]
+====
+Chunk-based parallel snapshotting is a Technology Preview feature.
+Technology Preview features are not supported with Red{nbsp}Hat production service level agreements (SLAs) and might not be functionally complete.
+Red{nbsp}Hat does not recommend using them in production.
+These features provide early access to upcoming product features, enabling customers to test functionality and provide feedback during the development process.
+For more information about the support scope of Red{nbsp}Hat Technology Preview features, see link:https://access.redhat.com/support/offerings/techpreview/[Technology Preview Features Support Scope].
+====
+endif::product[]
 
 |[[postgresql-property-legacy-snapshot-max-threads]]<<postgresql-property-legacy-snapshot-max-threads, `+legacy.snapshot.max.threads+`>>
 |`false`
-|Specifies whether the parallel initial snapshot uses the legacy table-per-thread algorithm.
-When set to `false` (the default), the connector will chunk the contents of the source table across all parallel initial snapshot threads for maximum performance.
-When set to `true`, the connector will process each table per thread.
+|The default value (`false`) enables the connector to accelerate initial snapshots by dividing tables into chunks and using separate threads to process each chunk concurrently.
+To revert to the legacy parallel snapshot behavior of processing one table per thread, set the value to `true`.
+
+[NOTE]
+====
+When the legacy behavior is enabled, threads that complete their table snapshot remain idle while waiting for other threads to complete.
+In environments that enforce connection timeouts, idle connections can prevent the connector from closing connections cleanly after the snapshot finishes.
+An exception can then result, even if the snapshot captures all data successfully.
+If you experience this problem, set `snapshot.max.threads` to `1` and retry the snapshot.
+====
+ifdef::community[]
+
+NOTE: The property `internal.legacy.snapshot.max.threads` is a deprecated alias for `legacy.snapshot.max.threads` and should not be used in new configurations.
+endif::community[]
+ifdef::product[]
+
+[IMPORTANT]
+====
+Chunk-based parallel snapshotting is a Technology Preview feature.
+Technology Preview features are not supported with Red{nbsp}Hat production service level agreements (SLAs) and might not be functionally complete.
+Red{nbsp}Hat does not recommend using them in production.
+These features provide early access to upcoming product features, enabling customers to test functionality and provide feedback during the development process.
+For more information about the support scope of Red{nbsp}Hat Technology Preview features, see link:https://access.redhat.com/support/offerings/techpreview/[Technology Preview Features Support Scope].
+====
+endif::product[]
 
 |[[postgresql-property-custom-metric-tags]]<<postgresql-property-custom-metric-tags, `custom.metric.tags`>>
 |`No default`
@@ -4835,6 +4999,17 @@ include::{partialsdir}/modules/all-connectors/frag-common-mbean-name.adoc[levelo
 
 include::{partialsdir}/modules/all-connectors/ref-connector-monitoring-streaming-metrics.adoc[leveloffset=+1]
 
+The {prodname} PostgreSQL connector also provides the following custom streaming metric:
+
+[cols="3,2,5",options="header"]
+|===
+|Attribute |Type |Description
+
+|[[postgres-streaming-metrics-total-number-of-logical-message-events-seen]]<<postgres-streaming-metrics-total-number-of-logical-message-events-seen, `+TotalNumberOfLogicalMessageEventsSeen+`>>
+|`long`
+|The total number of logical decoding message events processed by the connector since its last start or metrics reset.
+
+|===
 
 
 // Type: reference

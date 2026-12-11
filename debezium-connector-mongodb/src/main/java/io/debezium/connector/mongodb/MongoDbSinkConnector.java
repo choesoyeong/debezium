@@ -11,19 +11,25 @@ import java.util.Map;
 
 import org.apache.kafka.common.config.Config;
 import org.apache.kafka.common.config.ConfigDef;
+import org.apache.kafka.common.config.ConfigValue;
 import org.apache.kafka.connect.connector.Task;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.sink.SinkConnector;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import io.debezium.annotation.Immutable;
 import io.debezium.config.Configuration;
 import io.debezium.config.Field;
+import io.debezium.connector.mongodb.connection.MongoDbConnectionContext;
 import io.debezium.connector.mongodb.sink.Module;
 import io.debezium.connector.mongodb.sink.MongoDbSinkConnectorConfig;
 import io.debezium.connector.mongodb.sink.MongoDbSinkConnectorTask;
-import io.debezium.connector.mongodb.sink.SinkConnection;
 import io.debezium.metadata.ConfigDescriptor;
 
 public class MongoDbSinkConnector extends SinkConnector implements ConfigDescriptor {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(MongoDbSinkConnector.class);
 
     @Immutable
     private Map<String, String> properties;
@@ -68,19 +74,27 @@ public class MongoDbSinkConnector extends SinkConnector implements ConfigDescrip
 
     @Override
     public Config validate(Map<String, String> connectorConfigs) {
-        Config config = super.validate(connectorConfigs);
+        Configuration config = Configuration.from(connectorConfigs);
+        Map<String, ConfigValue> results = config.validate(MongoDbSinkConnectorConfig.ALL_FIELDS);
 
-        MongoDbSinkConnectorConfig sinkConfig;
-        try {
-            sinkConfig = new MongoDbSinkConnectorConfig(Configuration.from(connectorConfigs));
-            sinkConfig.validate();
+        final var connectionStringValidation = results.values().stream()
+                .filter(value -> value.name().equals(MongoDbSinkConnectorConfig.CONNECTION_STRING.name()))
+                .findFirst().orElseThrow();
+        if (connectionStringValidation.errorMessages().isEmpty()) {
+            try (var connectionContext = new MongoDbConnectionContext(Configuration.from(connectorConfigs))) {
+                if (!connectionContext.canConnect()) {
+                    connectionStringValidation.addErrorMessage("Unable to connect to the server.");
+                }
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ConnectException(e);
+            }
+            catch (RuntimeException e) {
+                connectionStringValidation.addErrorMessage("Error during connection validation: " + e.getMessage());
+            }
         }
-        catch (Exception e) {
-            return config;
-        }
 
-        SinkConnection.canConnect(config, MongoDbSinkConnectorConfig.CONNECTION_STRING);
-
-        return config;
+        return new Config(new ArrayList<>(results.values()));
     }
 }

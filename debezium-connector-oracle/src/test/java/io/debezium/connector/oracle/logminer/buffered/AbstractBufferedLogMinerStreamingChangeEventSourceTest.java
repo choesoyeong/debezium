@@ -10,8 +10,10 @@ import static io.debezium.config.CommonConnectorConfig.DEFAULT_MAX_QUEUE_SIZE;
 import static io.debezium.config.CommonConnectorConfig.DEFAULT_POLL_DISPATCH_INTERVAL_MILLIS;
 import static java.util.Collections.emptyList;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 
 import java.math.BigInteger;
@@ -24,15 +26,24 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.debezium.DebeziumException;
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.base.DefaultQueueProvider;
@@ -49,20 +60,25 @@ import io.debezium.connector.oracle.RedoThreadState;
 import io.debezium.connector.oracle.Scn;
 import io.debezium.connector.oracle.StreamingAdapter.TableNameCaseSensitivity;
 import io.debezium.connector.oracle.jdbc.OracleConnectionFactory;
+import io.debezium.connector.oracle.jdbc.OracleDatabaseSettings;
 import io.debezium.connector.oracle.jdbc.StandardOracleConnectionFactory;
 import io.debezium.connector.oracle.logminer.AbstractLogMinerStreamingChangeEventSource;
 import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSourceMetrics;
 import io.debezium.connector.oracle.logminer.buffered.BufferedLogMinerStreamingChangeEventSource.ProcessResult;
 import io.debezium.connector.oracle.logminer.events.EventType;
+import io.debezium.connector.oracle.logminer.events.LogMinerEvent;
 import io.debezium.connector.oracle.logminer.events.LogMinerEventRow;
+import io.debezium.connector.oracle.logminer.events.LogMinerRedoEvent;
+import io.debezium.connector.oracle.logminer.parser.DmlParserException;
+import io.debezium.connector.oracle.relational.OracleRelationalMetadataFactory;
 import io.debezium.connector.oracle.util.TestHelper;
+import io.debezium.data.Envelope.Operation;
 import io.debezium.doc.FixFor;
 import io.debezium.embedded.async.AbstractAsyncEngineConnectorTest;
 import io.debezium.junit.logging.LogInterceptor;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.ChangeEventSource.ChangeEventSourceContext;
-import io.debezium.relational.Column;
 import io.debezium.relational.CustomConverterRegistry;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
@@ -71,7 +87,7 @@ import io.debezium.schema.SchemaTopicNamingStrategy;
 import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Clock;
 
-import oracle.jdbc.OracleTypes;
+import ch.qos.logback.classic.Level;
 import oracle.sql.CharacterSet;
 
 /**
@@ -83,13 +99,18 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
 
     private static final Logger LOGGER = LoggerFactory.getLogger(AbstractBufferedLogMinerStreamingChangeEventSourceTest.class);
 
-    private static final String LOB_TABLE_NAME = "TEST_LOB_TABLE";
+    // The catalog of the mocked event rows and relational model, independent of the database the suite runs against
+    private static final String CATALOG_NAME = "ORCLPDB1";
     private static final String TRANSACTION_ID_1 = "1234567890";
     private static final String TRANSACTION_ID_2 = "9876543210";
     private static final String TRANSACTION_ID_3 = "9880212345";
     private static final String PARTIAL_TXN_ID_FULL = "0e001c0012345678";
     private static final String PARTIAL_TXN_ID_PARTIAL = "0e001c00ffffffff";
     private static final String PARTIAL_TXN_ID_OTHER = "0f001d0087654321";
+    private static final String PARTIAL_TXN_ID_SAME_PREFIX = "0e001c0087654321";
+    private static final byte[] XID_1 = new byte[]{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    private static final byte[] XID_2 = new byte[]{ 8, 7, 6, 5, 4, 3, 2, 1 };
+    private static final String ORA_00310 = "ORA-00310: archived log contains sequence 10; sequence 11 required";
 
     protected ChangeEventSourceContext context;
     protected EventDispatcher<OraclePartition, TableId> dispatcher;
@@ -360,53 +381,538 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
             final BufferedLogMinerStreamingChangeEventSource mock = Mockito.spy(source);
             Mockito.doReturn(ps).when(mock).createQueryStatement();
 
-            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(100), Scn.valueOf(200));
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(200));
             assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(100));
         }
     }
 
     @Test
-    @FixFor("DBZ-6679")
-    public void testNonEmptyResultSetWithMineRangeAdvancesCorrectly() throws Exception {
+    @FixFor({ "DBZ-6679", "debezium/dbz#3039" })
+    public void testNonEmptyResultSetWithMineRangeRereadsBufferedTransactions() throws Exception {
         if (!isTransactionAbandonmentSupported()) {
             return;
         }
 
         try (var source = getChangeEventSource(getConfig().build())) {
-            final ResultSet rs = Mockito.mock(ResultSet.class);
-            Mockito.when(rs.next()).thenReturn(true, false);
-            Mockito.when(rs.getString(1)).thenReturn("101");
-            Mockito.when(rs.getString(2)).thenReturn("insert into \"DEBEZIUM\".\"ABC\"(\"ID\",\"DATA\") values ('1','test');");
-            Mockito.when(rs.getInt(3)).thenReturn(EventType.INSERT.getValue());
-            Mockito.when(rs.getTimestamp(eq(4), any(Calendar.class))).thenReturn(Timestamp.valueOf(LocalDateTime.now()));
-            Mockito.when(rs.getString(7)).thenReturn("ABC");
-            Mockito.when(rs.getString(8)).thenReturn("DEBEZIUM");
-            Mockito.when(rs.getString(10)).thenReturn("AAAAAAAAAAAAAAAAAB");
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source, insertRow(101, XID_1));
 
-            final PreparedStatement ps = Mockito.mock(PreparedStatement.class);
-            Mockito.when(ps.executeQuery()).thenReturn(rs);
+            // The buffered transaction is re-read by the next mining step
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(200));
+            assertThat(result.miningSessionStartScn()).isEqualTo(Scn.valueOf(100));
+            assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(100));
+        }
+    }
 
-            final BufferedStreamingChangeEventSource mock = Mockito.spy(source);
-            Mockito.doReturn(ps).when(mock).createQueryStatement();
+    @Test
+    @FixFor({ "DBZ-9664", "debezium/dbz#3039" })
+    public void testNonEmptyResultSetWithMineRangeAdvancesReadPositionWhenRereadTransactionsDisabled() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
 
-            final OracleConnection connection = connectionFactory.mainConnection();
-            Mockito.doReturn("CREATE TABLE DEBEZIUM.ABC (ID primary key(9,0), data varchar2(50))")
-                    .when(connection)
-                    .getTableMetadataDdl(Mockito.any(TableId.class));
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_BUFFER_REREAD_TRANSACTIONS, false).build();
+        try (var source = getChangeEventSource(config)) {
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source, insertRow(101, XID_1));
 
-            final Table table = Table.editor()
-                    .tableId(TableId.parse(TestHelper.getDatabaseName() + ".DEBEZIUM.ABC"))
-                    .addColumn(Column.editor().name("ID").create())
-                    .addColumn(Column.editor().name("DATA").create())
-                    .setPrimaryKeyNames("ID").create();
-
-            Mockito.doReturn(table)
-                    .when(mock)
-                    .dispatchSchemaChangeEventAndGetTableForNewConfiguredTable(Mockito.any(TableId.class));
-
-            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(100), Scn.valueOf(200));
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(200));
             assertThat(result.miningSessionStartScn()).isEqualTo(Scn.valueOf(100));
             assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(101));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3039")
+    public void testReadPositionIsNotAdvancedPastEldestTransactionByRowsOfOtherTransactions() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            // A later transaction's row advances the last processed SCN past the eldest transaction
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source, insertRow(101, XID_1), insertRow(150, XID_2));
+
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(200));
+            assertThat(result.miningSessionStartScn()).isEqualTo(Scn.valueOf(100));
+            assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(100));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3039")
+    public void testDeferredTransactionStartReadPositionIsNotAdvancedPastEldestTransaction() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_BUFFER_DEFERRED_TRANSACTION_START, true).build();
+        try (var source = getChangeEventSource(config)) {
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source, insertRow(101, XID_1), insertRow(150, XID_2));
+
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(200));
+            assertThat(result.miningSessionStartScn()).isEqualTo(Scn.valueOf(100));
+            assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(100));
+        }
+    }
+
+    @Test
+    @FixFor({ "debezium/dbz#2046", "debezium/dbz#3039" })
+    public void testDeferredTransactionStartReadPositionAdvancesWhenRereadTransactionsDisabled() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_DEFERRED_TRANSACTION_START, true)
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_REREAD_TRANSACTIONS, false)
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source, insertRow(101, XID_1), insertRow(150, XID_2));
+
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(200));
+            assertThat(result.miningSessionStartScn()).isEqualTo(Scn.valueOf(149));
+            assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(150));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3039")
+    public void testRereadOfTransactionWithoutStartDoesNotDuplicateEvents() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            // The transaction's START was not mined, e.g. it was in progress when streaming started
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(insertRow(101, XID_1)),
+                    List.of(insertRow(101, XID_1), insertRow(102, XID_1)),
+                    List.of(insertRow(101, XID_1), insertRow(102, XID_1), commitRow(103, XID_1)));
+
+            final ProcessResult first = mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            final ProcessResult second = mock.process(first.readStartScn(), Scn.valueOf(150));
+            mock.process(second.readStartScn(), Scn.valueOf(150));
+
+            Mockito.verify(dispatcher, Mockito.times(2)).dispatchDataChangeEvent(any(), any(), any());
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2504")
+    public void testMiningPassCutByAnUnavailableLogIsDiscardedAndReadAgain() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(insertRow(101, XID_1), cut(ORA_00310)),
+                    List.of(insertRow(101, XID_1)));
+
+            // Nothing of the cut pass remains, not even the transaction it added, and the read position did not move
+            final ProcessResult cutResult = mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            assertThat(cutResult.readStartScn()).isEqualTo(Scn.valueOf(100));
+            assertThat(source.getTransactionCache().getTransactionCount()).isZero();
+            assertThat(source.getTransactionCache().getTransactionEvents()).isZero();
+
+            mock.process(cutResult.readStartScn(), Scn.valueOf(150));
+            assertThat(source.getTransactionCache().getTransactionCount()).isEqualTo(1);
+            assertThat(source.getTransactionCache().getTransactionEvents()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2504")
+    public void testMiningPassCutInABufferedTransactionDoesNotDuplicateEvents() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            // The transaction is re-read by every step, and the second step is cut after it replayed and added rows
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(insertRow(101, XID_1)),
+                    List.of(insertRow(101, XID_1), insertRow(102, XID_1), cut(ORA_00310)),
+                    List.of(insertRow(101, XID_1), insertRow(102, XID_1), commitRow(103, XID_1)));
+
+            final ProcessResult first = mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            final ProcessResult cutResult = mock.process(first.readStartScn(), Scn.valueOf(150));
+            assertThat(cutResult.readStartScn()).isEqualTo(first.readStartScn());
+            assertThat(source.getTransactionCache().getTransactionEvents()).isEqualTo(1);
+            mock.process(cutResult.readStartScn(), Scn.valueOf(150));
+
+            Mockito.verify(dispatcher, Mockito.times(2)).dispatchDataChangeEvent(any(), any(), any());
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3177")
+    public void testMiningPassWhoseQueryFailsWithAnUnavailableLogIsReadAgain() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            // LogMiner validates the logs when the query starts, so the error is raised before any row is read
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(insertRow(101, XID_1)),
+                    List.of(cut(ORA_00310)),
+                    List.of(insertRow(101, XID_1), insertRow(102, XID_1)));
+
+            final ProcessResult first = mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            assertThat(mock.isMiningPassIncomplete()).isFalse();
+
+            // The pass is read again, in a new mining session, with what earlier passes stored left as it was
+            final ProcessResult cutResult = mock.process(first.readStartScn(), Scn.valueOf(150));
+            assertThat(cutResult.readStartScn()).isEqualTo(first.readStartScn());
+            assertThat(mock.isMiningPassIncomplete()).isTrue();
+            assertThat(source.getTransactionCache().getTransactionEvents()).isEqualTo(1);
+
+            mock.process(cutResult.readStartScn(), Scn.valueOf(150));
+            assertThat(mock.isMiningPassIncomplete()).isFalse();
+            assertThat(source.getTransactionCache().getTransactionEvents()).isEqualTo(2);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "ORA-00308: cannot open archived log '/u01/app/oracle/oradata/ORCLCDB/redo02.log'",
+            "ORA-01368: Redo log file header mismatch for thread 1 sequence 1611." })
+    @FixFor("debezium/dbz#2813")
+    public void testMiningPassFailingBecauseAMinedLogChangedIsReadAgain(String error) throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            // The log switched between collecting the logs and LogMiner reading them, at the query or during the read
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(cut(error)),
+                    List.of(insertRow(101, XID_1), cut(error)),
+                    List.of(insertRow(101, XID_1)));
+
+            for (int attempt = 1; attempt <= 2; attempt++) {
+                assertThat(mock.process(Scn.valueOf(100), Scn.valueOf(150)).readStartScn()).isEqualTo(Scn.valueOf(100));
+                assertThat(mock.isMiningPassIncomplete()).isTrue();
+                assertThat(source.getTransactionCache().getTransactionEvents()).isZero();
+            }
+
+            mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            assertThat(mock.isMiningPassIncomplete()).isFalse();
+            assertThat(source.getTransactionCache().getTransactionEvents()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3177")
+    public void testMiningPassWhoseQueryFailsWithAnotherErrorIsThrownAtOnce() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(cut("ORA-03113: end-of-file on communication channel")));
+
+            assertThatThrownBy(() -> mock.process(Scn.valueOf(100), Scn.valueOf(150)))
+                    .isInstanceOf(SQLException.class)
+                    .hasMessageStartingWith("ORA-03113");
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2504")
+    public void testMiningPassCutRepeatedlyIsGivenUpAfterBoundedRetries() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            final List<MinedRow> cutStep = List.of(insertRow(101, XID_1), cut(ORA_00310));
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source, cutStep, cutStep, cutStep, cutStep, cutStep);
+
+            // Four cut passes are discarded and read again
+            for (int attempt = 1; attempt <= 4; attempt++) {
+                assertThat(mock.process(Scn.valueOf(100), Scn.valueOf(150)).readStartScn()).isEqualTo(Scn.valueOf(100));
+                assertThat(source.getTransactionCache().getTransactionEvents()).isZero();
+            }
+
+            // The fifth consecutive cut pass is given up, with nothing of it left in the buffer
+            assertThatThrownBy(() -> mock.process(Scn.valueOf(100), Scn.valueOf(150)))
+                    .isInstanceOf(SQLException.class)
+                    .hasMessageStartingWith("ORA-00310");
+            assertThat(source.getTransactionCache().getTransactionEvents()).isZero();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2504")
+    public void testMiningPassCutByAnotherErrorIsDiscardedAndThrownAtOnce() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(insertRow(101, XID_1), cut("ORA-03113: end-of-file on communication channel")));
+
+            assertThatThrownBy(() -> mock.process(Scn.valueOf(100), Scn.valueOf(150)))
+                    .isInstanceOf(SQLException.class)
+                    .hasMessageStartingWith("ORA-03113");
+            assertThat(source.getTransactionCache().getTransactionEvents()).isZero();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2504")
+    public void testCompletedMiningPassResetsTheCutPassCount() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_BUFFER_REREAD_TRANSACTIONS, false).build();
+        try (var source = getChangeEventSource(config)) {
+            // Cut and complete passes alternate, so no run of cut passes reaches the limit even though there are more
+            final List<List<MinedRow>> steps = new ArrayList<>();
+            for (int scn = 101; scn <= 106; scn++) {
+                steps.add(List.of(insertRow(scn, XID_1), cut(ORA_00310)));
+                steps.add(List.of(insertRow(scn, XID_1)));
+            }
+            @SuppressWarnings("unchecked")
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source, steps.toArray(new List[0]));
+
+            for (int scn = 101; scn <= 106; scn++) {
+                assertThat(mock.process(Scn.valueOf(scn - 1), Scn.valueOf(150)).readStartScn()).isEqualTo(Scn.valueOf(scn - 1));
+                mock.process(Scn.valueOf(scn - 1), Scn.valueOf(150));
+            }
+
+            assertThat(source.getTransactionCache().getTransactionCount()).isEqualTo(1);
+            assertThat(source.getTransactionCache().getTransactionEvents()).isEqualTo(6);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2504")
+    public void testDeferredTransactionPromotedByADiscardedPassIsDeferredAgain() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_DEFERRED_TRANSACTION_START, true)
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_REREAD_TRANSACTIONS, false)
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(startRow(101, XID_1)),
+                    List.of(insertRow(102, XID_1), cut(ORA_00310)),
+                    List.of(insertRow(102, XID_1)));
+
+            mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            assertThat(source.getPendingTransactions()).hasSize(1);
+            assertThat(source.getPendingTransactions().get(0).deferred()).isTrue();
+
+            // The cut pass promoted the transaction; its start is not mined again, so it is deferred again
+            mock.process(Scn.valueOf(101), Scn.valueOf(150));
+            assertThat(source.getTransactionCache().getTransactionCount()).isZero();
+            assertThat(source.getPendingTransactions()).hasSize(1);
+            assertThat(source.getPendingTransactions().get(0).deferred()).isTrue();
+
+            mock.process(Scn.valueOf(101), Scn.valueOf(150));
+            assertThat(source.getPendingTransactions()).hasSize(1);
+            assertThat(source.getPendingTransactions().get(0).deferred()).isFalse();
+            assertThat(source.getPendingTransactions().get(0).startScn()).isEqualTo(Scn.valueOf(101));
+            assertThat(source.getTransactionCache().getTransactionEvents()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2935")
+    public void testRereadOfCommittedTransactionsForgottenByTheProcessedCapDoesNotDuplicateEvents() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOB_ENABLED, true)
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_PROCESSED_TRANSACTIONS_MAX, 1)
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            // The open transaction keeps the re-read window at its start, so the two committed transactions are
+            // mined again; the cap forgets the first of them when the second commits
+            final byte[] xid3 = new byte[]{ 2, 4, 6, 8, 1, 3, 5, 7 };
+            final List<MinedRow> rows = List.of(
+                    insertRow(101, XID_1),
+                    insertRow(102, XID_2), commitRow(103, XID_2),
+                    insertRow(104, xid3), commitRow(105, xid3));
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source, rows, rows);
+
+            final ProcessResult first = mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            assertThat(source.getTransactionCache().getProcessedTransactionCount()).isEqualTo(1);
+            mock.process(first.readStartScn(), Scn.valueOf(150));
+
+            // The forgotten transaction is buffered again, and discarded when its commit is recognized, so each of the
+            // committed transactions is dispatched once, and only the open transaction stays buffered
+            Mockito.verify(dispatcher, Mockito.times(2)).dispatchTransactionCommittedEvent(any(), any(), any());
+            assertThat(source.getTransactionCache().getTransactionCount()).isEqualTo(1);
+            assertThat(source.getTransactionCache().getProcessedTransactionCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2935")
+    public void testRereadWithoutLobRemembersCommittedTransactions() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOB_ENABLED, false)
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_REREAD_TRANSACTIONS, true)
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            // The open transaction keeps the re-read window at its start, so the committed transaction is mined again
+            final List<MinedRow> rows = List.of(insertRow(101, XID_1), insertRow(102, XID_2), commitRow(103, XID_2));
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source, rows, rows);
+
+            final ProcessResult first = mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            assertThat(first.readStartScn()).isEqualTo(Scn.valueOf(100));
+            assertThat(source.getTransactionCache().getProcessedTransactionCount()).isEqualTo(1);
+
+            mock.process(first.readStartScn(), Scn.valueOf(150));
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchTransactionCommittedEvent(any(), any(), any());
+            assertThat(source.getTransactionCache().getTransactionCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2935")
+    public void testProcessedTransactionsAreForgottenWhenTheReadPositionMovesPastThem() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_REREAD_TRANSACTIONS, false)
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            // Without re-reading, the next step starts at the last row read, so only the transaction that committed
+            // there can be mined again
+            final byte[] xid3 = new byte[]{ 2, 4, 6, 8, 1, 3, 5, 7 };
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source,
+                    insertRow(101, XID_1), insertRow(102, XID_2), commitRow(103, XID_2), insertRow(104, xid3), commitRow(105, xid3));
+
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(105));
+            assertThat(source.getTransactionCache().getProcessedTransactionCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2935")
+    public void testProcessedTransactionsAreForgottenWhenNoTransactionIsBuffered() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOB_ENABLED, true).build();
+        try (var source = getChangeEventSource(config)) {
+            // With nothing buffered, the next step starts at the last row read, so only the transaction that committed
+            // there can be mined again
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source,
+                    insertRow(101, XID_1), commitRow(102, XID_1), insertRow(103, XID_2), commitRow(104, XID_2));
+
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(104));
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+            assertThat(source.getTransactionCache().getProcessedTransactionCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3039")
+    public void testReadPositionAdvancesWhenWindowMaxAdvancesPastEldestTransaction() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_WINDOW_MAX_MS, 60_000).build();
+        try (var source = getChangeEventSource(config)) {
+            // The first transaction is older than the window, so the window advances to the second transaction
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source,
+                    insertRow(101, XID_1).at(LocalDateTime.now().minusHours(1)), insertRow(150, XID_2));
+
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(200));
+            assertThat(result.miningSessionStartScn()).isEqualTo(Scn.valueOf(149));
+            assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(150));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3039")
+    public void testLobRereadAfterWindowMaxAdvanceKeepsEventsOfTransactionsBeforeWindow() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOB_ENABLED, "true")
+                .with(OracleConnectorConfig.LOG_MINING_WINDOW_MAX_MS, 60_000)
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            // The first transaction is older than the window, so the re-read starts within it and returns only its
+            // later rows, which must not be matched against its first events
+            final LocalDateTime old = LocalDateTime.now().minusHours(1);
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(insertRow(101, XID_1).at(old), insertRow(102, XID_1).at(old), insertRow(150, XID_2)),
+                    List.of(insertRow(150, XID_2), insertRow(160, XID_1)));
+
+            final ProcessResult first = mock.process(Scn.valueOf(100), Scn.valueOf(200));
+            assertThat(first.readStartScn()).isEqualTo(Scn.valueOf(149));
+            mock.process(first.readStartScn(), Scn.valueOf(200));
+
+            // The first transaction keeps its 2 earlier events and adds the new one, the second is not duplicated
+            assertTransactionEvents(mock.getTransactionCache(), 4);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3039")
+    public void testDeferredTransactionStartReadPositionIsNotAdvancedByWindowMax() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_DEFERRED_TRANSACTION_START, true)
+                .with(OracleConnectorConfig.LOG_MINING_WINDOW_MAX_MS, 60_000)
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source,
+                    insertRow(101, XID_1).at(LocalDateTime.now().minusHours(1)), insertRow(150, XID_2));
+
+            final ProcessResult result = mock.process(Scn.valueOf(100), Scn.valueOf(200));
+            assertThat(result.miningSessionStartScn()).isEqualTo(Scn.valueOf(100));
+            assertThat(result.readStartScn()).isEqualTo(Scn.valueOf(100));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3039")
+    public void testDeferredTransactionStartRereadOfPromotedTransactionDoesNotDuplicateEvents() throws Exception {
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_BUFFER_DEFERRED_TRANSACTION_START, true).build();
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1));
+            // A re-read returns the START of the promoted transaction again
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1));
+
+            assertThat(source.getDeferredTransactionCount()).isZero();
+            assertTransactionEvents(source.getTransactionCache(), 1);
+
+            source.processEvent(getCommitLogMinerEventRow(3, TRANSACTION_ID_1));
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchDataChangeEvent(any(), any(), any());
+            assertThat(source.getDeferredTransactionCount()).isZero();
         }
     }
 
@@ -427,6 +933,8 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
             source.abandonTransactions(Duration.ofHours(1L));
 
             assertThat(source.getTransactionCache().isEmpty()).isTrue();
+            // The next mining pass derives the offset from the cache or the checkpoint
+            Mockito.verify(offsetContext, Mockito.never()).setScn(any());
         }
     }
 
@@ -469,6 +977,7 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
             assertThat(source.getTransactionCache().isEmpty()).isFalse();
             assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_1)).isNull();
             assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_2)).isNotNull();
+            Mockito.verify(offsetContext, Mockito.never()).setScn(any());
         }
     }
 
@@ -527,6 +1036,7 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
             assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_1)).isNull();
             assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_2)).isNull();
             assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_3)).isNotNull();
+            Mockito.verify(offsetContext, Mockito.never()).setScn(any());
         }
     }
 
@@ -564,7 +1074,33 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
     }
 
     @Test
-    @FixFor("DBZ-1145")
+    @FixFor({ "debezium/dbz#1960", "debezium/dbz#2935" })
+    public void testAbandonedTransactionDetailsListTablesOfRolledBackChanges() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final LogInterceptor logInterceptor = new LogInterceptor(BufferedLogMinerStreamingChangeEventSource.class);
+        LogInterceptor.changeLoggerLevel(BufferedLogMinerStreamingChangeEventSource.class.getName() + ".AbandonedDetails", Level.DEBUG);
+        try (var source = getChangeEventSource(getConfig().build())) {
+            Mockito.when(offsetContext.getScn()).thenReturn(Scn.valueOf(1L));
+            Mockito.when(offsetContext.getSnapshotScn()).thenReturn(Scn.NULL);
+
+            final Instant changeTime = Instant.now().minus(24, ChronoUnit.HOURS);
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1, changeTime, "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            // A change on a second table that is rolled back to a savepoint still lists the table
+            source.processEvent(getUpdateLogMinerEventRow(3, TRANSACTION_ID_1, changeTime, "TEST_TABLE2", "AAAAAAAAAAAAAAAAAC", "'update'"));
+            source.processEvent(getRollbackToSavepointLogMinerEventRow(4, TRANSACTION_ID_1, changeTime, "TEST_TABLE2", "AAAAAAAAAAAAAAAAAC", "'insert'"));
+            source.abandonTransactions(Duration.ofHours(1L));
+
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+            assertThat(logInterceptor.containsWarnMessage("2 tables [")).isTrue();
+            assertThat(logInterceptor.containsWarnMessage("ORCLPDB1.DEBEZIUM.TEST_TABLE2")).isTrue();
+        }
+    }
+
+    @Test
+    @FixFor({ "DBZ-1145", "debezium/dbz#3236" })
     public void testCacheIsEmptyWhenTransactionIsRolledBackWithPartialTransactionId() throws Exception {
         try (var source = getChangeEventSource(getConfig().build())) {
             source.processEvent(getStartLogMinerEventRow(1, PARTIAL_TXN_ID_FULL));
@@ -576,7 +1112,8 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
             source.processEvent(getRollbackLogMinerEventRow(3, PARTIAL_TXN_ID_PARTIAL));
 
             assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_FULL)).isFalse();
-            assertThat(metrics.getRolledBackTransactionIds()).contains(PARTIAL_TXN_ID_PARTIAL);
+            // The rollback is resolved to the transaction it ends
+            assertThat(metrics.getRolledBackTransactionIds()).contains(PARTIAL_TXN_ID_FULL);
         }
     }
 
@@ -600,6 +1137,153 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
     }
 
     @Test
+    @FixFor("debezium/dbz#3048")
+    public void testRollbackOfCachedTransactionRecordsCheckpointScn() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(90, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(95, TRANSACTION_ID_1));
+            source.processEvent(getCommitLogMinerEventRow(100, TRANSACTION_ID_1, 1));
+            source.processEvent(getStartLogMinerEventRow(200, TRANSACTION_ID_2));
+            source.processEvent(getInsertLogMinerEventRow(201, TRANSACTION_ID_2));
+            source.processEvent(getRollbackLogMinerEventRow(250, TRANSACTION_ID_2, 1));
+
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+            assertThat(offsetContext.getCommitScn().getCommitScnForRedoThread(1)).isEqualTo(Scn.valueOf(250));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3048")
+    public void testRollbackOfTransactionNotInCacheRecordsCheckpointScn() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getRollbackLogMinerEventRow(250, TRANSACTION_ID_1, 1));
+
+            assertThat(offsetContext.getCommitScn().getCommitScnForRedoThread(1)).isEqualTo(Scn.valueOf(250));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3048")
+    public void testRollbackMatchedByPrefixRecordsCheckpointScn() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, PARTIAL_TXN_ID_FULL));
+            source.processEvent(getInsertLogMinerEventRow(2, PARTIAL_TXN_ID_FULL));
+            source.processEvent(getRollbackLogMinerEventRow(3, PARTIAL_TXN_ID_PARTIAL, 1));
+
+            assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_FULL)).isFalse();
+            assertThat(offsetContext.getCommitScn().getCommitScnForRedoThread(1)).isEqualTo(Scn.valueOf(3));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3048")
+    public void testAlreadyHandledRollbackDoesNotMoveCheckpointScnBackward() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getRollbackLogMinerEventRow(300, TRANSACTION_ID_1, 1));
+            // A rollback re-mined after a restart is older than the recorded checkpoint
+            source.processEvent(getRollbackLogMinerEventRow(250, TRANSACTION_ID_2, 1));
+
+            assertThat(offsetContext.getCommitScn().getCommitScnForRedoThread(1)).isEqualTo(Scn.valueOf(300));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3048")
+    public void testRollbackWithoutRedoThreadDoesNotRecordCheckpointScn() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getRollbackLogMinerEventRow(250, TRANSACTION_ID_1, 0));
+
+            assertThat(offsetContext.getCommitScn().getRedoThreadCommitScn(0)).isNull();
+            assertThat(offsetContext.getCommitScn().getMaxCheckpointScn()).isEqualTo(Scn.NULL);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3048")
+    public void testOffsetScnAdvancesToRollbackScnWhenRollbackEmptiesCache() throws Exception {
+        assertOffsetScnAdvancesToRollbackScnWhenRollbackEmptiesCache(getConfig().build());
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3048")
+    public void testOffsetScnAdvancesToRollbackScnWhenRollbackEmptiesCacheWithDeferredTransactionStart() throws Exception {
+        assertOffsetScnAdvancesToRollbackScnWhenRollbackEmptiesCache(getConfig()
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_DEFERRED_TRANSACTION_START, true)
+                .build());
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2576")
+    public void testBatchDebugLoggingIncludesActiveTransactionMetadataOldestFirst() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final LogInterceptor logInterceptor = new LogInterceptor(BufferedLogMinerStreamingChangeEventSource.class);
+        logInterceptor.setLoggerLevel(BufferedLogMinerStreamingChangeEventSource.class, Level.DEBUG);
+        try (var source = getChangeEventSource(getConfig().build())) {
+            final ResultSet rs = Mockito.mock(ResultSet.class);
+            Mockito.when(rs.next()).thenReturn(false);
+
+            final PreparedStatement ps = Mockito.mock(PreparedStatement.class);
+            Mockito.when(ps.executeQuery()).thenReturn(rs);
+
+            final BufferedStreamingChangeEventSource mock = Mockito.spy(source);
+            Mockito.doReturn(ps).when(mock).createQueryStatement();
+
+            // The second transaction is older by SCN and must be reported first
+            final Instant firstStart = Instant.parse("2024-01-01T10:00:00Z");
+            final Instant secondStart = Instant.parse("2024-01-01T09:00:00Z");
+            mock.processEvent(getStartLogMinerEventRow(10, TRANSACTION_ID_1, firstStart));
+            mock.processEvent(getInsertLogMinerEventRow(11, TRANSACTION_ID_1));
+            mock.processEvent(getInsertLogMinerEventRow(12, TRANSACTION_ID_1));
+            mock.processEvent(getStartLogMinerEventRow(5, TRANSACTION_ID_2, secondStart));
+            mock.processEvent(getInsertLogMinerEventRow(6, TRANSACTION_ID_2));
+
+            mock.process(Scn.valueOf(100), Scn.valueOf(200));
+
+            assertThat(logInterceptor.messageMatches("All active transactions: "
+                    + TRANSACTION_ID_2 + " \\(startScn=5, changeTime=" + secondStart + ", userName=.*, clientId=.*, redoThread=\\d+, events=1\\), "
+                    + TRANSACTION_ID_1 + " \\(startScn=10, changeTime=" + firstStart + ", userName=.*, clientId=.*, redoThread=\\d+, events=2\\)"))
+                    .isTrue();
+            assertThat(logInterceptor.containsMessage("All deferred transactions:")).isFalse();
+        }
+        finally {
+            logInterceptor.setLoggerLevel(BufferedLogMinerStreamingChangeEventSource.class, null);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2577")
+    public void testPendingTransactionsAreOrderedOldestFirstWithEventCounts() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            // Second transaction starts first by SCN but is added after the first to prove the ordering is by SCN
+            source.processEvent(getStartLogMinerEventRow(10, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(11, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(12, TRANSACTION_ID_1));
+            source.processEvent(getStartLogMinerEventRow(5, TRANSACTION_ID_2));
+            source.processEvent(getInsertLogMinerEventRow(6, TRANSACTION_ID_2));
+
+            final List<PendingTransaction> pending = source.getPendingTransactions();
+
+            assertThat(pending).hasSize(2);
+            assertThat(pending.get(0).transactionId()).isEqualTo(TRANSACTION_ID_2);
+            assertThat(pending.get(0).startScn()).isEqualTo(Scn.valueOf(5));
+            assertThat(pending.get(0).eventCount()).isEqualTo(1);
+            assertThat(pending.get(0).deferred()).isFalse();
+            assertThat(pending.get(1).transactionId()).isEqualTo(TRANSACTION_ID_1);
+            assertThat(pending.get(1).startScn()).isEqualTo(Scn.valueOf(10));
+            assertThat(pending.get(1).eventCount()).isEqualTo(2);
+            assertThat(pending.get(1).deferred()).isFalse();
+
+            source.processEvent(getCommitLogMinerEventRow(13, TRANSACTION_ID_1));
+            source.processEvent(getCommitLogMinerEventRow(14, TRANSACTION_ID_2));
+
+            assertThat(source.getPendingTransactions()).isEmpty();
+        }
+    }
+
+    @Test
     @FixFor("DBZ-1145")
     public void testCacheIsNotEmptyWhenNoMatchingTransactionExistsForPartialTransactionId() throws Exception {
         try (var source = getChangeEventSource(getConfig().build())) {
@@ -615,20 +1299,492 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
     }
 
     @Test
-    @FixFor("DBZ-9615")
-    public void testSavepointRollbackInsertWithNullLob() throws Exception {
-        final Configuration config = getConfig()
-                .with(OracleConnectorConfig.LOB_ENABLED, true)
-                .build();
+    @FixFor("debezium/dbz#1960")
+    public void testPartialRollbackIsIgnoredWhenNoTransactionMatchesPrefix() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, PARTIAL_TXN_ID_OTHER));
+            source.processEvent(getInsertLogMinerEventRow(2, PARTIAL_TXN_ID_OTHER, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getUpdateLogMinerEventRow(3, PARTIAL_TXN_ID_OTHER, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
 
+            // The undo refers to a prefix that no cached transaction shares
+            source.processEvent(getRollbackToSavepointLogMinerEventRow(4, PARTIAL_TXN_ID_PARTIAL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+
+            assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_PARTIAL)).isFalse();
+            assertThat(source.getTransactionCache().getTransactionEventCount(source.getTransactionCache().getTransaction(PARTIAL_TXN_ID_OTHER))).isEqualTo(2);
+            assertThat(metrics.getNumberOfPartialRollbackCount()).isZero();
+
+            source.processEvent(getCommitLogMinerEventRow(5, PARTIAL_TXN_ID_OTHER));
+
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.CREATE));
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.UPDATE));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#1960")
+    public void testPartialRollbackIsAppliedWhenExactlyOneTransactionMatchesPrefix() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, PARTIAL_TXN_ID_FULL));
+            source.processEvent(getInsertLogMinerEventRow(2, PARTIAL_TXN_ID_FULL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getUpdateLogMinerEventRow(3, PARTIAL_TXN_ID_FULL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+
+            // The undo's sequence could not be resolved, but exactly one cached transaction shares its prefix
+            source.processEvent(getRollbackToSavepointLogMinerEventRow(4, PARTIAL_TXN_ID_PARTIAL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+
+            assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_PARTIAL)).isFalse();
+            assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_FULL)).isTrue();
+            assertThat(metrics.getNumberOfPartialRollbackCount()).isEqualTo(1);
+
+            source.processEvent(getCommitLogMinerEventRow(5, PARTIAL_TXN_ID_FULL));
+
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.CREATE));
+            Mockito.verify(dispatcher, Mockito.never())
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.UPDATE));
+        }
+    }
+
+    @Test
+    @FixFor({ "debezium/dbz#1960", "debezium/dbz#3236" })
+    public void testPartialRollbackIsAppliedToTheNewestOfMultipleTransactionsMatchingPrefix() throws Exception {
+        final LogInterceptor logInterceptor = new LogInterceptor(BufferedLogMinerStreamingChangeEventSource.class);
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, PARTIAL_TXN_ID_FULL));
+            source.processEvent(getInsertLogMinerEventRow(2, PARTIAL_TXN_ID_FULL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getUpdateLogMinerEventRow(3, PARTIAL_TXN_ID_FULL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+            source.processEvent(getStartLogMinerEventRow(4, PARTIAL_TXN_ID_SAME_PREFIX));
+            source.processEvent(getInsertLogMinerEventRow(5, PARTIAL_TXN_ID_SAME_PREFIX, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAC", "'insert'"));
+            source.processEvent(getUpdateLogMinerEventRow(6, PARTIAL_TXN_ID_SAME_PREFIX, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAC", "'update'"));
+
+            // Two cached transactions share the undo's segment and slot: the older one's end was missed, so the undo
+            // belongs to the one that started last
+            source.processEvent(getRollbackToSavepointLogMinerEventRow(7, PARTIAL_TXN_ID_PARTIAL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAC", "'insert'"));
+
+            assertThat(logInterceptor.containsWarnMessage("Transaction " + PARTIAL_TXN_ID_PARTIAL + " has no sequence and 2 transactions in flight")).isTrue();
+            assertThat(metrics.getAmbiguousTransactionIdCount()).isEqualTo(1);
+            assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_PARTIAL)).isFalse();
+            assertThat(source.getTransactionCache().getTransactionEventCount(source.getTransactionCache().getTransaction(PARTIAL_TXN_ID_FULL))).isEqualTo(2);
+            assertThat(source.getTransactionCache().getTransactionEventCount(source.getTransactionCache().getTransaction(PARTIAL_TXN_ID_SAME_PREFIX))).isEqualTo(3);
+            assertThat(metrics.getNumberOfPartialRollbackCount()).isEqualTo(1);
+
+            source.processEvent(getCommitLogMinerEventRow(8, PARTIAL_TXN_ID_FULL));
+            source.processEvent(getCommitLogMinerEventRow(9, PARTIAL_TXN_ID_SAME_PREFIX));
+
+            Mockito.verify(dispatcher, Mockito.times(2))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.CREATE));
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.UPDATE));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3236")
+    public void testTransactionIdMatchingMultipleTransactionsIsReportedOncePerMiningPass() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        // Two transactions of the same undo segment and slot, and the id LogMiner reports without a sequence
+        final byte[] older = new byte[]{ 0x0e, 0x00, 0x1c, 0x00, 1, 0, 0, 0 };
+        final byte[] newer = new byte[]{ 0x0e, 0x00, 0x1c, 0x00, 2, 0, 0, 0 };
+        final byte[] withoutSequence = new byte[]{ 0x0e, 0x00, 0x1c, 0x00, (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff };
+
+        final LogInterceptor logInterceptor = new LogInterceptor(BufferedLogMinerStreamingChangeEventSource.class);
+        try (var source = getChangeEventSource(getConfig().build())) {
+            final BufferedStreamingChangeEventSource mock = spyWithMinedSteps(source,
+                    List.of(insertRow(101, older), insertRow(102, newer), insertRow(103, withoutSequence), insertRow(104, withoutSequence)),
+                    List.of(insertRow(105, withoutSequence)));
+
+            // The older transaction stays in the buffer, so both rows match two transactions, which is reported once
+            final ProcessResult first = mock.process(Scn.valueOf(100), Scn.valueOf(150));
+            assertThat(metrics.getAmbiguousTransactionIdCount()).isEqualTo(1);
+            assertThat(logInterceptor.getLogEntriesThatContainsMessage("has no sequence and 2 transactions in flight")).hasSize(1);
+            assertThat(source.getTransactionCache().getTransactionCount()).isEqualTo(2);
+            assertThat(source.getTransactionCache().getTransactionEvents()).isEqualTo(4);
+
+            // And once more by the next mining pass
+            mock.process(first.readStartScn(), Scn.valueOf(150));
+            assertThat(metrics.getAmbiguousTransactionIdCount()).isEqualTo(2);
+            assertThat(logInterceptor.getLogEntriesThatContainsMessage("has no sequence and 2 transactions in flight")).hasSize(2);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3236")
+    public void testChangeWithoutSequenceIsBufferedInTheMatchingTransaction() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, PARTIAL_TXN_ID_FULL));
+            source.processEvent(getInsertLogMinerEventRow(2, PARTIAL_TXN_ID_FULL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+
+            // After a session restart, LogMiner reports the transaction's next change and its commit without a sequence
+            source.processEvent(getUpdateLogMinerEventRow(3, PARTIAL_TXN_ID_PARTIAL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+
+            assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_PARTIAL)).isFalse();
+            assertThat(source.getTransactionCache().getTransactionEventCount(source.getTransactionCache().getTransaction(PARTIAL_TXN_ID_FULL))).isEqualTo(2);
+
+            source.processEvent(getCommitLogMinerEventRow(4, PARTIAL_TXN_ID_PARTIAL));
+
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+            assertThat(source.getTransactionCache().isTransactionProcessed(PARTIAL_TXN_ID_FULL)).isTrue();
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.CREATE));
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.UPDATE));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3236")
+    public void testCommitWithoutSequenceCommitsTheNewestOfMultipleCachedTransactions() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, PARTIAL_TXN_ID_FULL));
+            source.processEvent(getInsertLogMinerEventRow(2, PARTIAL_TXN_ID_FULL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getStartLogMinerEventRow(4, PARTIAL_TXN_ID_SAME_PREFIX));
+            source.processEvent(getInsertLogMinerEventRow(5, PARTIAL_TXN_ID_SAME_PREFIX, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAC", "'insert'"));
+
+            source.processEvent(getCommitLogMinerEventRow(8, PARTIAL_TXN_ID_PARTIAL));
+
+            // Only the transaction that started last is committed, the older one stays in the buffer
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchDataChangeEvent(any(), any(), any());
+            assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_SAME_PREFIX)).isFalse();
+            assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_FULL)).isTrue();
+            assertTransactionEvents(source.getTransactionCache(), 1);
+            assertThat(metrics.getAmbiguousTransactionIdCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3236")
+    public void testRollbackWithoutSequenceDoesNotEndATransactionThatStartedAfterIt() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(10, PARTIAL_TXN_ID_SAME_PREFIX));
+            source.processEvent(getInsertLogMinerEventRow(11, PARTIAL_TXN_ID_SAME_PREFIX, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAC", "'insert'"));
+
+            // A range read again returns the rollback of an earlier transaction that had the same undo segment and slot
+            source.processEvent(getRollbackLogMinerEventRow(5, PARTIAL_TXN_ID_PARTIAL));
+
+            assertThat(source.getTransactionCache().containsTransaction(PARTIAL_TXN_ID_SAME_PREFIX)).isTrue();
+            assertThat(source.getTransactionCache().isTransactionProcessed(PARTIAL_TXN_ID_SAME_PREFIX)).isFalse();
+            assertTransactionEvents(source.getTransactionCache(), 1);
+            assertThat(metrics.getAmbiguousTransactionIdCount()).isZero();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3236")
+    public void testChangeWithoutSequenceIsNotBufferedInATransactionThatStartedAfterIt() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, PARTIAL_TXN_ID_FULL));
+            source.processEvent(getInsertLogMinerEventRow(2, PARTIAL_TXN_ID_FULL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getStartLogMinerEventRow(10, PARTIAL_TXN_ID_SAME_PREFIX));
+            source.processEvent(getInsertLogMinerEventRow(11, PARTIAL_TXN_ID_SAME_PREFIX, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAC", "'insert'"));
+
+            // The change is older than the second transaction, so it can only belong to the first one
+            source.processEvent(getUpdateLogMinerEventRow(5, PARTIAL_TXN_ID_PARTIAL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+
+            final LogMinerTransactionCache cache = source.getTransactionCache();
+            assertThat(cache.getTransactionEventCount(cache.getTransaction(PARTIAL_TXN_ID_FULL))).isEqualTo(2);
+            assertThat(cache.getTransactionEventCount(cache.getTransaction(PARTIAL_TXN_ID_SAME_PREFIX))).isEqualTo(1);
+            assertThat(cache.containsTransaction(PARTIAL_TXN_ID_PARTIAL)).isFalse();
+            assertThat(metrics.getAmbiguousTransactionIdCount()).isZero();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3236")
+    public void testTransactionWithoutSequenceIsNotRememberedAsProcessed() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            // No transaction in flight has the segment and slot, so the change is buffered under the id it was mined with
+            source.processEvent(getInsertLogMinerEventRow(1, PARTIAL_TXN_ID_PARTIAL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'first'"));
+            source.processEvent(getCommitLogMinerEventRow(2, PARTIAL_TXN_ID_PARTIAL));
+
+            // A later transaction reuses the slot, so its rows must not be skipped as if they were already processed
+            source.processEvent(getInsertLogMinerEventRow(3, PARTIAL_TXN_ID_PARTIAL, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAC", "'second'"));
+            source.processEvent(getCommitLogMinerEventRow(4, PARTIAL_TXN_ID_PARTIAL));
+
+            assertThat(source.getTransactionCache().getProcessedTransactionCount()).isZero();
+            Mockito.verify(dispatcher, Mockito.times(2))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.CREATE));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2666")
+    public void testInternalEventIsNotStoredWhenInternalEventsAreExcluded() throws Exception {
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS, "false").build();
         try (var source = getChangeEventSource(config)) {
             source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
-            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1, Instant.now(), LOB_TABLE_NAME, "AAAAAAAAAAAAAAAAAA", "EMPTY_CLOB()"));
-            source.processEvent(getUpdateLogMinerEventRow(3, TRANSACTION_ID_1, Instant.now(), LOB_TABLE_NAME, "AAAAAAAAAAAAAAAAAB", "NULL"));
-            source.processEvent(getRollbackToSavepointLogMinerEventRow(4, TRANSACTION_ID_1, Instant.now(), LOB_TABLE_NAME, "AAAAAAAAAAAAAAAAAB"));
-            source.processEvent(getCommitLogMinerEventRow(5, TRANSACTION_ID_1));
+            source.processEvent(getUpdateLogMinerEventRow(2, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+
+            // A stray INTERNAL row is dropped while INTERNAL events are excluded
+            source.processEvent(getInternalLogMinerEventRow(3, TRANSACTION_ID_1, "AAAAAAAAAAAAAAAAAB", "TEST_TABLE"));
+
+            assertTransactionEvents(source.getTransactionCache(), 1);
+        }
+    }
+
+    @Test
+    @FixFor({ "debezium/dbz#2666", "debezium/dbz#2634" })
+    public void testInternalEventIsStoredWhateverPrecedesIt() throws Exception {
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS, "true").build();
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            // The first event of the transaction, which an undo never reads
+            source.processEvent(getInternalLogMinerEventRow(2, TRANSACTION_ID_1, "AAAAAAAAAAAAAAAAAB", null));
+            source.processEvent(getInsertLogMinerEventRow(3, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            // After an INSERT of the same row, and of another row, which an undo never reads either
+            source.processEvent(getInternalLogMinerEventRow(4, TRANSACTION_ID_1, "AAAAAAAAAAAAAAAAAB", "TEST_TABLE"));
+            source.processEvent(getInternalLogMinerEventRow(5, TRANSACTION_ID_1, "AAAAAAAAAAAAAAAAAC", null));
+
+            // Each mined INTERNAL row is stored, and which ones an undo reads is decided at commit
+            assertTransactionEvents(source.getTransactionCache(), 4);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2634")
+    public void testUnnamedOperationAndInternalEventWithTheUndoFlagAreStoredButNotCountedAsUndos() throws Exception {
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS, "true").build();
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getUpdateLogMinerEventRow(2, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAA", "'update'"));
+
+            final LogMinerEventRow unnamed = getInternalLogMinerEventRow(3, TRANSACTION_ID_1, "AAASmYAAMAAAB0HAAA", null);
+            Mockito.when(unnamed.getEventType()).thenReturn(EventType.UNNAMED_OPCODE_118);
+            source.processEvent(unnamed);
+
+            final LogMinerEventRow undoFlag = getInternalLogMinerEventRow(4, TRANSACTION_ID_1, "AAASmYAAAAAAAAAAAA", null);
+            Mockito.when(undoFlag.isRollbackFlag()).thenReturn(true);
+            source.processEvent(undoFlag);
+
+            assertTransactionEvents(source.getTransactionCache(), 3);
+            assertThat(metrics.getNumberOfPartialRollbackCount()).isZero();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2634")
+    public void testUnnamedOperationIsNotDispatchedWhenTheTransactionHasNoUndo() throws Exception {
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS, "true").build();
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1));
+
+            // No row of the transaction has the undo flag, so the partial rollback filter does not run for it
+            final LogMinerEventRow unnamed = getInternalLogMinerEventRow(3, TRANSACTION_ID_1, "AAASmYAAMAAAB0HAAA", null);
+            Mockito.when(unnamed.getEventType()).thenReturn(EventType.UNNAMED_OPCODE_118);
+            source.processEvent(unnamed);
+            assertTransactionEvents(source.getTransactionCache(), 2);
+
+            source.processEvent(getCommitLogMinerEventRow(4, TRANSACTION_ID_1));
+
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchDataChangeEvent(any(), any(), any());
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2634")
+    public void testAbandonedTransactionDetailsLeaveOutTheUnnamedOperation() throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        final LogInterceptor logInterceptor = new LogInterceptor(BufferedLogMinerStreamingChangeEventSource.class);
+        LogInterceptor.changeLoggerLevel(BufferedLogMinerStreamingChangeEventSource.class.getName() + ".AbandonedDetails", Level.DEBUG);
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS, "true").build();
+        try (var source = getChangeEventSource(config)) {
+            Mockito.when(offsetContext.getScn()).thenReturn(Scn.valueOf(1L));
+            Mockito.when(offsetContext.getSnapshotScn()).thenReturn(Scn.NULL);
+
+            final Instant changeTime = Instant.now().minus(24, ChronoUnit.HOURS);
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1, changeTime, "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            // The unnamed operation has no table
+            final LogMinerEventRow unnamed = getInternalLogMinerEventRow(3, TRANSACTION_ID_1, "AAASmYAAMAAAB0HAAA", null);
+            Mockito.when(unnamed.getEventType()).thenReturn(EventType.UNNAMED_OPCODE_118);
+            Mockito.when(unnamed.getChangeTime()).thenReturn(changeTime);
+            source.processEvent(unnamed);
+            source.abandonTransactions(Duration.ofHours(1L));
+
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+            assertThat(logInterceptor.containsWarnMessage("1 tables [")).isTrue();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2666")
+    public void testInternalEventIsNotStoredForATransactionNotInTheBuffer() throws Exception {
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS, "true").build();
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getInternalLogMinerEventRow(1, TRANSACTION_ID_1, "AAAAAAAAAAAAAAAAAB", null));
+
+            assertThat(source.getTransactionCache().getTransactionCount()).isZero();
+        }
+    }
+
+    @Test
+    @FixFor({ "debezium/dbz#2666", "debezium/dbz#2634" })
+    public void testInternalEventAfterUpdateOfSameRowIsNotReadByAnUndoWithLobEnabled() throws Exception {
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOB_ENABLED, "true")
+                .with(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS, "true")
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getUpdateLogMinerEventRow(3, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+            // With LOB columns mined, an undo only reads an INTERNAL row after a SELECT_LOB_LOCATOR or LOB_* row
+            source.processEvent(getInternalLogMinerEventRow(4, TRANSACTION_ID_1, "AAAAAAAAAAAAAAAAAB", "TEST_TABLE"));
+            source.processEvent(getRollbackToSavepointLogMinerEventRow(5, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getCommitLogMinerEventRow(6, TRANSACTION_ID_1));
+
+            // The undo reverts the UPDATE, so only the INSERT is dispatched
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.CREATE));
             Mockito.verify(dispatcher, Mockito.never())
-                    .dispatchDataChangeEvent(any(), any(), any());
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.UPDATE));
+        }
+    }
+
+    @Test
+    @FixFor({ "DBZ-1914", "debezium/dbz#1960" })
+    public void testSavepointRollbackIdempotence() throws Exception {
+        final Configuration config = getConfig().build();
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getUpdateLogMinerEventRow(3, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+            source.processEvent(getRollbackToSavepointLogMinerEventRow(4, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            // Simulate a new mining session
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getUpdateLogMinerEventRow(3, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+            source.processEvent(getRollbackToSavepointLogMinerEventRow(4, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getCommitLogMinerEventRow(5, TRANSACTION_ID_1));
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.CREATE));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    void shouldStoreDataEventUnparsedUntilCommit() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1));
+
+            final LogMinerTransactionCache cache = source.getTransactionCache();
+            final List<LogMinerEvent> events = new ArrayList<>();
+            cache.forEachEvent(cache.getTransaction(TRANSACTION_ID_1), event -> {
+                events.add(event);
+                return true;
+            });
+
+            assertThat(events).hasSize(1);
+            assertThat(events.get(0)).isInstanceOf(LogMinerRedoEvent.class);
+            assertThat(((LogMinerRedoEvent) events.get(0)).getRedoSql())
+                    .isEqualTo("insert into \"DEBEZIUM\".\"TEST_TABLE\"(\"ID\",\"DATA\") values ('1','Test');");
+            Mockito.verify(dispatcher, Mockito.never()).dispatchDataChangeEvent(any(), any(), any());
+        }
+    }
+
+    @Test
+    @FixFor({ "debezium/dbz#2943", "debezium/dbz#2935" })
+    void shouldStoreInternalAndRollbackRowsAsRedoEvents() throws Exception {
+        final Configuration config = getConfig().with(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS, "true").build();
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getUpdateLogMinerEventRow(2, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+            source.processEvent(getInternalLogMinerEventRow(3, TRANSACTION_ID_1, "AAAAAAAAAAAAAAAAAB", "TEST_TABLE"));
+            source.processEvent(getStartLogMinerEventRow(4, TRANSACTION_ID_2));
+            source.processEvent(getUpdateLogMinerEventRow(5, TRANSACTION_ID_2, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAC", "'update'"));
+            // Undoes the update, which stays stored alongside the rollback row until commit time
+            source.processEvent(getRollbackToSavepointLogMinerEventRow(6, TRANSACTION_ID_2, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAC", "'before'"));
+
+            final LogMinerTransactionCache cache = source.getTransactionCache();
+            final List<LogMinerEvent> first = new ArrayList<>();
+            cache.forEachEvent(cache.getTransaction(TRANSACTION_ID_1), event -> {
+                first.add(event);
+                return true;
+            });
+            final List<LogMinerEvent> second = new ArrayList<>();
+            cache.forEachEvent(cache.getTransaction(TRANSACTION_ID_2), event -> {
+                second.add(event);
+                return true;
+            });
+
+            assertThat(first).hasSize(2).allMatch(LogMinerRedoEvent.class::isInstance);
+            assertThat(first.get(1).getEventType()).isEqualTo(EventType.INTERNAL);
+            assertThat(second).hasSize(2).allMatch(LogMinerRedoEvent.class::isInstance);
+            assertThat(second.get(1).isRollbackFlag()).isTrue();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    void shouldParseDataEventWithTableSchemaAtCommit() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+
+            // The row names a column that the relational model does not have yet
+            final LogMinerEventRow insert = getInsertLogMinerEventRow(2, TRANSACTION_ID_1);
+            Mockito.when(insert.getRedoSql())
+                    .thenReturn("insert into \"DEBEZIUM\".\"TEST_TABLE\"(\"ID\",\"DATA\",\"DATA2\") values ('1','Test','Test2');");
+            source.processEvent(insert);
+
+            // The column is added to the relational model before the transaction commits
+            schema.refresh(schema.tableFor(TableId.parse("ORCLPDB1.DEBEZIUM.TEST_TABLE")).edit()
+                    .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("DATA2").create())
+                    .create());
+
+            source.processEvent(getCommitLogMinerEventRow(3, TRANSACTION_ID_1));
+
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.CREATE));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    void shouldFailToParseUnparseableDataEventAtCommit() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getUnparseableInsertLogMinerEventRow(2, TRANSACTION_ID_1));
+
+            assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_1).getNumberOfEvents()).isEqualTo(1);
+            assertThatThrownBy(() -> source.processEvent(getCommitLogMinerEventRow(3, TRANSACTION_ID_1)))
+                    .isInstanceOf(DmlParserException.class);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    void shouldNotParseDataEventOfRolledBackTransaction() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getUnparseableInsertLogMinerEventRow(2, TRANSACTION_ID_1));
+            source.processEvent(getRollbackLogMinerEventRow(3, TRANSACTION_ID_1));
+
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+            Mockito.verify(dispatcher, Mockito.never()).dispatchDataChangeEvent(any(), any(), any());
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    void shouldNotParseDataEventOfAlreadyHandledTransaction() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            // Records a checkpoint past the commit of the transaction re-mined below
+            source.processEvent(getRollbackLogMinerEventRow(300, TRANSACTION_ID_2, 1));
+
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getUnparseableInsertLogMinerEventRow(2, TRANSACTION_ID_1));
+            source.processEvent(getCommitLogMinerEventRow(250, TRANSACTION_ID_1, 1));
+
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+            Mockito.verify(dispatcher, Mockito.never()).dispatchDataChangeEvent(any(), any(), any());
         }
     }
 
@@ -706,13 +1862,416 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
         }
     }
 
+    @Test
+    @FixFor({ "dbz#2777", "debezium/dbz#2935" })
+    void testTransactionEventsCountTracksCachedEvents() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            final LogMinerTransactionCache cache = source.getTransactionCache();
+            assertTransactionEvents(cache, 0);
+
+            source.processEvent(getStartLogMinerEventRow(1, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(2, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            source.processEvent(getUpdateLogMinerEventRow(3, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'update'"));
+            source.processEvent(getStartLogMinerEventRow(4, TRANSACTION_ID_2));
+            source.processEvent(getInsertLogMinerEventRow(5, TRANSACTION_ID_2));
+            assertTransactionEvents(cache, 3);
+
+            // The undo is resolved at commit time, so the undone update stays buffered alongside the rollback event
+            source.processEvent(getRollbackToSavepointLogMinerEventRow(6, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'insert'"));
+            assertTransactionEvents(cache, 4);
+
+            source.processEvent(getCommitLogMinerEventRow(7, TRANSACTION_ID_1));
+            assertTransactionEvents(cache, 1);
+
+            source.processEvent(getRollbackLogMinerEventRow(8, TRANSACTION_ID_2));
+            assertTransactionEvents(cache, 0);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2798")
+    void shouldSkipEventForNonCapturedTableResolvedFromPrimaryOnPhysicalStandby() throws Exception {
+        final Configuration config = getPhysicalStandbyConfig().build();
+        final OracleConnectorConfig connectorConfig = new OracleConnectorConfig(config);
+        final OracleConnection primary = connectionFactory.mainConnection();
+        Mockito.when(primary.getTableIdByObjectId(CATALOG_NAME, 250282L, 250282L))
+                .thenReturn(new TableId(CATALOG_NAME, "SYS", "MY_TABLE"));
+
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getUnresolvableInsertLogMinerEventRow(2, TRANSACTION_ID_1, 250282L));
+
+            Mockito.verify(primary).setSessionToPdb(connectorConfig.getPdbName());
+            Mockito.verify(primary).getTableIdByObjectId(CATALOG_NAME, 250282L, 250282L);
+            Mockito.verify(primary).resetSessionToCdb();
+            assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_1)).isNull();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2798")
+    void shouldFailWhenPrimaryCannotResolveObjectOnPhysicalStandby() throws Exception {
+        // The mocked primary resolves nothing unless stubbed, which mirrors an object unknown to its catalog.
+        try (var source = getChangeEventSource(getPhysicalStandbyConfig().build())) {
+            assertThatThrownBy(() -> source.processEvent(getUnresolvableInsertLogMinerEventRow(2, TRANSACTION_ID_1, 250282L)))
+                    .isInstanceOf(DebeziumException.class)
+                    .hasMessageContaining("Failed to resolve a table for object id 250282");
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2798")
+    void shouldSkipEventWhenPrimaryCannotResolveObjectOnPhysicalStandbyAndFailureModeIsWarn() throws Exception {
+        final Configuration config = getPhysicalStandbyConfig()
+                .with(CommonConnectorConfig.EVENT_PROCESSING_FAILURE_HANDLING_MODE, "warn")
+                .build();
+        final LogInterceptor logInterceptor = new LogInterceptor(AbstractLogMinerStreamingChangeEventSource.class);
+
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getUnresolvableInsertLogMinerEventRow(2, TRANSACTION_ID_1, 250282L));
+
+            assertThat(logInterceptor.containsWarnMessage("Failed to resolve a table for object id 250282")).isTrue();
+            assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_1)).isNull();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2798")
+    void shouldNotQueryPrimaryForUnresolvableObjectWhenNotPhysicalStandby() throws Exception {
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.TEST_TABLE")
+                .with(OracleConnectorConfig.LOG_MINING_STRATEGY, "hybrid")
+                .build();
+        final OracleConnection primary = connectionFactory.mainConnection();
+
+        try (var source = getChangeEventSource(config)) {
+            assertThatThrownBy(() -> source.processEvent(getUnresolvableInsertLogMinerEventRow(2, TRANSACTION_ID_1, 250282L)))
+                    .isInstanceOf(DebeziumException.class);
+
+            Mockito.verify(primary, Mockito.never()).getTableIdByObjectId(any(), Mockito.anyLong(), Mockito.anyLong());
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2798")
+    void shouldProcessEventForCapturedTableResolvedFromPrimaryOnPhysicalStandby() throws Exception {
+        final Configuration config = getPhysicalStandbyConfig().build();
+        final TableId resolvedTableId = new TableId(CATALOG_NAME, "DEBEZIUM", "TEST_TABLE");
+        final OracleConnection primary = connectionFactory.mainConnection();
+        // The stub only matches when the streaming source hands the event's catalog to the lookup.
+        Mockito.when(primary.getTableIdByObjectId(CATALOG_NAME, 250282L, 250282L)).thenReturn(resolvedTableId);
+
+        try (var source = getChangeEventSource(config)) {
+            final LogMinerEventRow event = getUnresolvableInsertLogMinerEventRow(2, TRANSACTION_ID_1, 250282L);
+            source.processEvent(event);
+
+            // The identifier must match the relational model's table, including its catalog; otherwise the
+            // event is treated as one for a newly discovered table and a schema change is dispatched for it.
+            assertThat(event.getTableId()).isEqualTo(resolvedTableId);
+            Mockito.verify(dispatcher, Mockito.never()).dispatchSchemaChangeEvent(any(), any(), any(), any());
+            assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_1).getNumberOfEvents()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2798")
+    void shouldQueryPrimaryOnceForRepeatedEventsOfNonCapturedObjectOnPhysicalStandby() throws Exception {
+        final Configuration config = getPhysicalStandbyConfig().build();
+        final OracleConnection primary = connectionFactory.mainConnection();
+        Mockito.when(primary.getTableIdByObjectId(CATALOG_NAME, 250282L, 250282L))
+                .thenReturn(new TableId(CATALOG_NAME, "SYS", "MY_TABLE"));
+
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getUnresolvableInsertLogMinerEventRow(2, TRANSACTION_ID_1, 250282L));
+            source.processEvent(getUnresolvableInsertLogMinerEventRow(3, TRANSACTION_ID_1, 250282L));
+
+            Mockito.verify(primary, Mockito.times(1)).getTableIdByObjectId(CATALOG_NAME, 250282L, 250282L);
+            assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_1)).isNull();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2798")
+    void shouldQueryPrimaryAgainWhenDataObjectIdChangesOnPhysicalStandby() throws Exception {
+        final Configuration config = getPhysicalStandbyConfig().build();
+        final OracleConnection primary = connectionFactory.mainConnection();
+        Mockito.when(primary.getTableIdByObjectId(eq(CATALOG_NAME), eq(250282L), Mockito.anyLong()))
+                .thenReturn(new TableId(CATALOG_NAME, "SYS", "MY_TABLE"));
+
+        try (var source = getChangeEventSource(config)) {
+            // A truncate or a table move assigns a new data object id, which must invalidate the cached answer.
+            source.processEvent(getUnresolvableInsertLogMinerEventRow(2, TRANSACTION_ID_1, 250282L, 250282L));
+            source.processEvent(getUnresolvableInsertLogMinerEventRow(3, TRANSACTION_ID_1, 250282L, 250283L));
+
+            Mockito.verify(primary).getTableIdByObjectId(CATALOG_NAME, 250282L, 250282L);
+            Mockito.verify(primary).getTableIdByObjectId(CATALOG_NAME, 250282L, 250283L);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2798")
+    void shouldCacheUnresolvableObjectFromPrimaryOnPhysicalStandbyWhenFailureModeIsWarn() throws Exception {
+        final Configuration config = getPhysicalStandbyConfig()
+                .with(CommonConnectorConfig.EVENT_PROCESSING_FAILURE_HANDLING_MODE, "warn")
+                .build();
+        final OracleConnection primary = connectionFactory.mainConnection();
+
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getUnresolvableInsertLogMinerEventRow(2, TRANSACTION_ID_1, 250282L));
+            source.processEvent(getUnresolvableInsertLogMinerEventRow(3, TRANSACTION_ID_1, 250282L));
+
+            Mockito.verify(primary, Mockito.times(1)).getTableIdByObjectId(CATALOG_NAME, 250282L, 250282L);
+            assertThat(source.getTransactionCache().getTransaction(TRANSACTION_ID_1)).isNull();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testSchemaChangeIsAppliedWhenItsTransactionCommits() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(100, TRANSACTION_ID_1));
+            source.processEvent(getDdlLogMinerEventRow(101, TRANSACTION_ID_1));
+
+            Mockito.verify(dispatcher, Mockito.never()).dispatchSchemaChangeEvent(any(), any(), any(), any());
+
+            source.processEvent(getCommitLogMinerEventRow(102, TRANSACTION_ID_1, 1));
+
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchSchemaChangeEvent(any(), any(), any(), any());
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testSchemaChangeIsNotAppliedWhenItsTransactionRollsBack() throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(100, TRANSACTION_ID_1));
+            source.processEvent(getDdlLogMinerEventRow(101, TRANSACTION_ID_1));
+            source.processEvent(getRollbackLogMinerEventRow(102, TRANSACTION_ID_1, 1));
+
+            Mockito.verify(dispatcher, Mockito.never()).dispatchSchemaChangeEvent(any(), any(), any(), any());
+            assertThat(source.getTransactionCache().isEmpty()).isTrue();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testSchemaChangeIsAppliedOnceWhenRereadAfterAnotherTransactionCommits() throws Exception {
+        assertSchemaChangeIsAppliedOnceWhenRereadAfterAnotherTransactionEnds(false);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testSchemaChangeIsAppliedOnceWhenRereadAfterAnotherTransactionRollsBack() throws Exception {
+        assertSchemaChangeIsAppliedOnceWhenRereadAfterAnotherTransactionEnds(true);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testSchemaChangeIsAppliedAfterRestartWhenAnotherTransactionCommittedBeforeItsCommit() throws Exception {
+        assertSchemaChangeIsAppliedAfterRestartWhenAnotherTransactionEndedBeforeItsCommit(false);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testSchemaChangeIsAppliedAfterRestartWhenAnotherTransactionRolledBackBeforeItsCommit() throws Exception {
+        assertSchemaChangeIsAppliedAfterRestartWhenAnotherTransactionEndedBeforeItsCommit(true);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testSchemaChangeOfExcludedUserIsNotApplied() throws Exception {
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOG_MINING_SCHEMA_CHANGES_USERNAME_EXCLUDE_LIST, TestHelper.SCHEMA_USER)
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            source.processEvent(getStartLogMinerEventRow(100, TRANSACTION_ID_1));
+            source.processEvent(getDdlLogMinerEventRow(101, TRANSACTION_ID_1));
+            source.processEvent(getCommitLogMinerEventRow(102, TRANSACTION_ID_1, 1));
+
+            Mockito.verify(dispatcher, Mockito.never()).dispatchSchemaChangeEvent(any(), any(), any(), any());
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testSchemaChangeIsAppliedWhenTransactionDataIsSkippedByUserName() throws Exception {
+        final Configuration config = getConfig()
+                .with(OracleConnectorConfig.LOG_MINING_USERNAME_EXCLUDE_LIST, TestHelper.SCHEMA_USER)
+                .build();
+        try (var source = getChangeEventSource(config)) {
+            final LogMinerEventRow start = getStartLogMinerEventRow(100, TRANSACTION_ID_1);
+            Mockito.when(start.getUserName()).thenReturn(TestHelper.SCHEMA_USER);
+            source.processEvent(start);
+            source.processEvent(getInsertLogMinerEventRow(101, TRANSACTION_ID_1));
+            source.processEvent(getDdlLogMinerEventRow(102, TRANSACTION_ID_1));
+            source.processEvent(getCommitLogMinerEventRow(103, TRANSACTION_ID_1, 1));
+
+            Mockito.verify(dispatcher, Mockito.never()).dispatchDataChangeEvent(any(), any(), any());
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchSchemaChangeEvent(any(), any(), any(), any());
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testSchemaChangeAlreadySentIsSkippedWhenTransactionIsResumed() throws Exception {
+        // The offsets show that the schema change, the transaction's first event, was sent before a restart
+        Mockito.when(offsetContext.getTransactionId()).thenReturn(TRANSACTION_ID_1);
+        Mockito.when(offsetContext.getTransactionSequence()).thenReturn(1L);
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(100, TRANSACTION_ID_1));
+            source.processEvent(getDdlLogMinerEventRow(101, TRANSACTION_ID_1));
+            source.processEvent(getInsertLogMinerEventRow(102, TRANSACTION_ID_1));
+            source.processEvent(getCommitLogMinerEventRow(103, TRANSACTION_ID_1, 1));
+
+            Mockito.verify(dispatcher, Mockito.never()).dispatchSchemaChangeEvent(any(), any(), any(), any());
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchDataChangeEvent(any(), any(), any());
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    public void testRowAfterSchemaChangeInSameTransactionIsParsedWithChangedSchema() throws Exception {
+        // Applying the schema change adds the column to the relational model
+        final TableId tableId = TableId.parse("ORCLPDB1.DEBEZIUM.TEST_TABLE");
+        Mockito.doAnswer(invocation -> {
+            schema.refresh(schema.tableFor(tableId).edit()
+                    .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("DATA2").create())
+                    .create());
+            return null;
+        }).when(dispatcher).dispatchSchemaChangeEvent(any(), any(), any(), any());
+
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(100, TRANSACTION_ID_1));
+            source.processEvent(getDdlLogMinerEventRow(101, TRANSACTION_ID_1));
+
+            // A column added with a sequence default is filled in for the existing rows by updates that follow the
+            // schema change in its transaction
+            final LogMinerEventRow update = getUpdateLogMinerEventRow(102, TRANSACTION_ID_1, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'Test'");
+            Mockito.when(update.getRedoSql())
+                    .thenReturn("update \"DEBEZIUM\".\"TEST_TABLE\" set \"DATA2\" = '3' where \"ID\" = '1' and ROWID = 'AAAAAAAAAAAAAAAAAB';");
+            source.processEvent(update);
+
+            source.processEvent(getCommitLogMinerEventRow(103, TRANSACTION_ID_1, 1));
+
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchSchemaChangeEvent(any(), any(), any(), any());
+            Mockito.verify(dispatcher, Mockito.times(1))
+                    .dispatchDataChangeEvent(any(), any(), argThat(emitter -> emitter.getOperation() == Operation.UPDATE));
+        }
+    }
+
+    private void assertSchemaChangeIsAppliedOnceWhenRereadAfterAnotherTransactionEnds(boolean rollback) throws Exception {
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(100, TRANSACTION_ID_1));
+            source.processEvent(getDdlLogMinerEventRow(101, TRANSACTION_ID_1));
+            source.processEvent(getStartLogMinerEventRow(102, TRANSACTION_ID_2));
+            source.processEvent(getInsertLogMinerEventRow(103, TRANSACTION_ID_2));
+            source.processEvent(endLogMinerEventRow(rollback, 104, TRANSACTION_ID_2));
+
+            // The next mining step reads again from the start of the transaction in progress, after the checkpoint
+            // of the other transaction's end
+            source.processEvent(getStartLogMinerEventRow(100, TRANSACTION_ID_1));
+            source.processEvent(getDdlLogMinerEventRow(101, TRANSACTION_ID_1));
+            source.processEvent(getStartLogMinerEventRow(102, TRANSACTION_ID_2));
+            source.processEvent(getInsertLogMinerEventRow(103, TRANSACTION_ID_2));
+            source.processEvent(endLogMinerEventRow(rollback, 104, TRANSACTION_ID_2));
+            source.processEvent(getCommitLogMinerEventRow(105, TRANSACTION_ID_1, 1));
+
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchSchemaChangeEvent(any(), any(), any(), any());
+            Mockito.verify(dispatcher, Mockito.times(rollback ? 0 : 1)).dispatchDataChangeEvent(any(), any(), any());
+        }
+    }
+
+    private void assertSchemaChangeIsAppliedAfterRestartWhenAnotherTransactionEndedBeforeItsCommit(boolean rollback) throws Exception {
+        // The offsets of a stop after the other transaction ended, while the schema change's transaction was in progress
+        offsetContext.getCommitScn().recordCheckpoint(endLogMinerEventRow(rollback, 104, TRANSACTION_ID_2));
+        try (var source = getChangeEventSource(getConfig().build())) {
+            source.processEvent(getStartLogMinerEventRow(100, TRANSACTION_ID_1));
+            source.processEvent(getDdlLogMinerEventRow(101, TRANSACTION_ID_1));
+            source.processEvent(getStartLogMinerEventRow(102, TRANSACTION_ID_2));
+            source.processEvent(getInsertLogMinerEventRow(103, TRANSACTION_ID_2));
+            source.processEvent(endLogMinerEventRow(rollback, 104, TRANSACTION_ID_2));
+            source.processEvent(getCommitLogMinerEventRow(105, TRANSACTION_ID_1, 1));
+
+            Mockito.verify(dispatcher, Mockito.times(1)).dispatchSchemaChangeEvent(any(), any(), any(), any());
+            Mockito.verify(dispatcher, Mockito.never()).dispatchDataChangeEvent(any(), any(), any());
+        }
+    }
+
+    private LogMinerEventRow endLogMinerEventRow(boolean rollback, long scn, String transactionId) {
+        return rollback ? getRollbackLogMinerEventRow(scn, transactionId, 1) : getCommitLogMinerEventRow(scn, transactionId, 1);
+    }
+
+    private Configuration.Builder getPhysicalStandbyConfig() {
+        // An include list is required so that an object-id based table name is not treated as captured.
+        return getConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.TEST_TABLE")
+                .with(OracleConnectorConfig.CAPTURE_MODE, "physical_standby")
+                .with(OracleConnectorConfig.LOG_MINING_ARCHIVE_LOG_ONLY_MODE, true)
+                .with(OracleConnectorConfig.LOG_MINING_STRATEGY, "dictionary_from_file")
+                .with(OracleConnectorConfig.LOG_MINING_PATH_DICTIONARY, "/opt/oracle/dictionary.ora");
+    }
+
+    /**
+     * Creates an INSERT row for an object the mining dictionary cannot describe, which LogMiner names as
+     * {@code UNKNOWN.OBJ# <id>}. The table identifier is held in a reference so that the mocked row observes
+     * the identifier the streaming source resolves for it.
+     */
+    private LogMinerEventRow getUnresolvableInsertLogMinerEventRow(long scn, String transactionId, long objectId) {
+        return getUnresolvableInsertLogMinerEventRow(scn, transactionId, objectId, objectId);
+    }
+
+    private LogMinerEventRow getUnresolvableInsertLogMinerEventRow(long scn, String transactionId, long objectId, long dataObjectId) {
+        final AtomicReference<TableId> tableId = new AtomicReference<>(new TableId(CATALOG_NAME, "UNKNOWN", "OBJ# " + objectId));
+        final LogMinerEventRow row = getInsertLogMinerEventRow(scn, transactionId, Instant.now(), "TEST_TABLE", "AAAAAAAAAAAAAAAAAB", "'Test'");
+        Mockito.when(row.getTableId()).thenAnswer(invocation -> tableId.get());
+        Mockito.when(row.getTableName()).thenAnswer(invocation -> tableId.get().table());
+        Mockito.doAnswer(invocation -> {
+            tableId.set(invocation.getArgument(0));
+            return null;
+        }).when(row).setTableId(any());
+        Mockito.when(row.getObjectId()).thenReturn(objectId);
+        Mockito.when(row.getDataObjectId()).thenReturn(dataObjectId);
+        return row;
+    }
+
+    private void assertOffsetScnAdvancesToRollbackScnWhenRollbackEmptiesCache(Configuration config) throws Exception {
+        if (!isTransactionAbandonmentSupported()) {
+            return;
+        }
+
+        try (var source = getChangeEventSource(config)) {
+            // The mined row is the commit of an unknown transaction, which leaves the checkpoint unchanged
+            final BufferedStreamingChangeEventSource mock = spyWithMinedRows(source, commitRow(260, XID_1));
+
+            mock.processEvent(getStartLogMinerEventRow(90, TRANSACTION_ID_1));
+            mock.processEvent(getInsertLogMinerEventRow(95, TRANSACTION_ID_1));
+            mock.processEvent(getCommitLogMinerEventRow(100, TRANSACTION_ID_1, 1));
+            mock.processEvent(getStartLogMinerEventRow(200, TRANSACTION_ID_2));
+            mock.processEvent(getInsertLogMinerEventRow(201, TRANSACTION_ID_2));
+            mock.processEvent(getRollbackLogMinerEventRow(250, TRANSACTION_ID_2, 1));
+
+            mock.process(Scn.valueOf(240), Scn.valueOf(300));
+
+            Mockito.verify(offsetContext).setScn(Scn.valueOf(250));
+            Mockito.verify(offsetContext, Mockito.never()).setScn(Scn.valueOf(100));
+        }
+    }
+
+    private static void assertTransactionEvents(LogMinerTransactionCache cache, int expected) {
+        // The running count must always match the events of the cached transactions
+        final int cachedEvents = cache.streamTransactionsAndReturn(stream -> stream.mapToInt(cache::getTransactionEventCount).sum());
+        assertThat(cachedEvents).isEqualTo(expected);
+        assertThat(cache.getTransactionEvents()).isEqualTo(expected);
+    }
+
     private OracleDatabaseSchema createOracleDatabaseSchema() throws Exception {
         Configuration configuration = getConfig().build();
         final OracleConnectorConfig connectorConfig = new OracleConnectorConfig(configuration);
         final TopicNamingStrategy topicNamingStrategy = SchemaTopicNamingStrategy.create(connectorConfig);
         final SchemaNameAdjuster schemaNameAdjuster = connectorConfig.schemaNameAdjuster();
         final OracleConnection connection = connectionFactory.mainConnection();
-        final OracleValueConverters converters = connectorConfig.getAdapter().getValueConverter(connectorConfig, connection);
+        final OracleValueConverters converters = connectorConfig.getAdapter().getValueConverter(connectorConfig, connection,
+                new OracleDatabaseSettings(CharacterSet.make(CharacterSet.AL32UTF8_CHARSET), CharacterSet.make(CharacterSet.UTF8_CHARSET), false, false));
         final OracleDefaultValueConverter defaultValueConverter = new OracleDefaultValueConverter(converters, connection);
         final TableNameCaseSensitivity sensitivity = connectorConfig.getAdapter().getTableNameCaseSensitivity(connection);
 
@@ -722,23 +2281,25 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
                 schemaNameAdjuster,
                 topicNamingStrategy,
                 sensitivity,
-                false, new CustomConverterRegistry(emptyList()), new OracleTaskContext(configuration, connectorConfig));
+                new CustomConverterRegistry(emptyList()),
+                new OracleTaskContext(configuration, connectorConfig));
 
-        Table table = Table.editor()
+        Table table = OracleRelationalMetadataFactory.INSTANCE.tableEditor()
                 .tableId(TableId.parse("ORCLPDB1.DEBEZIUM.TEST_TABLE"))
-                .addColumn(Column.editor().name("ID").create())
-                .addColumn(Column.editor().name("DATA").create())
-                .create();
-
-        Table lobTable = Table.editor()
-                .tableId(TableId.parse("ORCLPDB1.DEBEZIUM.TEST_LOB_TABLE"))
-                .addColumn(Column.editor().name("ID").type("VARCHAR2(50)").create())
-                .addColumn(Column.editor().name("DATA").type("CLOB").jdbcType(OracleTypes.CLOB).create())
-                .setPrimaryKeyNames("ID")
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("ID").create())
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("DATA").create())
                 .create();
 
         schema.refresh(table);
-        schema.refresh(lobTable);
+
+        // Typed columns: the field-name cache compares columns by type and the first table's are typeless
+        Table secondTable = OracleRelationalMetadataFactory.INSTANCE.tableEditor()
+                .tableId(TableId.parse("ORCLPDB1.DEBEZIUM.TEST_TABLE2"))
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("ID").type("VARCHAR2(50)").create())
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("DATA").type("VARCHAR2(50)").create())
+                .create();
+
+        schema.refresh(secondTable);
         return schema;
     }
 
@@ -756,8 +2317,6 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
         OracleConnection connection = Mockito.mock(OracleConnection.class);
         Mockito.when(connection.connection(Mockito.anyBoolean())).thenReturn(conn);
         Mockito.when(connection.connection()).thenReturn(conn);
-        Mockito.when(connection.getNationalCharacterSet()).thenReturn(CharacterSet.make(CharacterSet.UTF8_CHARSET));
-        Mockito.when(connection.getDatabaseCharacterSet()).thenReturn(CharacterSet.make(CharacterSet.AL32UTF8_CHARSET));
         if (!singleOptionalValueThrowException) {
             Mockito.when(connection.singleOptionalValue(anyString(), any())).thenReturn(BigInteger.TWO);
         }
@@ -800,8 +2359,17 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
         return getStartLogMinerEventRow(scn, transactionId, Instant.now());
     }
 
+    private static LogMinerEventRow mockLogMinerEventRow() {
+        final LogMinerEventRow row = Mockito.mock(LogMinerEventRow.class);
+        Mockito.doAnswer(invocation -> {
+            Mockito.doReturn(invocation.getArgument(0)).when(row).getTransactionId();
+            return null;
+        }).when(row).setTransactionId(anyString());
+        return row;
+    }
+
     private LogMinerEventRow getStartLogMinerEventRow(long scn, String transactionId, Instant changeTime) {
-        LogMinerEventRow row = Mockito.mock(LogMinerEventRow.class);
+        LogMinerEventRow row = mockLogMinerEventRow();
         Mockito.when(row.getEventType()).thenReturn(EventType.START);
         Mockito.when(row.getTransactionId()).thenReturn(transactionId);
         Mockito.when(row.getScn()).thenReturn(Scn.valueOf(scn));
@@ -810,7 +2378,7 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
     }
 
     private LogMinerEventRow getCommitLogMinerEventRow(long scn, String transactionId) {
-        LogMinerEventRow row = Mockito.mock(LogMinerEventRow.class);
+        LogMinerEventRow row = mockLogMinerEventRow();
         Mockito.when(row.getEventType()).thenReturn(EventType.COMMIT);
         Mockito.when(row.getTransactionId()).thenReturn(transactionId);
         Mockito.when(row.getScn()).thenReturn(Scn.valueOf(scn));
@@ -818,12 +2386,24 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
         return row;
     }
 
+    private LogMinerEventRow getCommitLogMinerEventRow(long scn, String transactionId, int thread) {
+        final LogMinerEventRow row = getCommitLogMinerEventRow(scn, transactionId);
+        Mockito.when(row.getThread()).thenReturn(thread);
+        return row;
+    }
+
     private LogMinerEventRow getRollbackLogMinerEventRow(long scn, String transactionId) {
-        LogMinerEventRow row = Mockito.mock(LogMinerEventRow.class);
+        LogMinerEventRow row = mockLogMinerEventRow();
         Mockito.when(row.getEventType()).thenReturn(EventType.ROLLBACK);
         Mockito.when(row.getTransactionId()).thenReturn(transactionId);
         Mockito.when(row.getScn()).thenReturn(Scn.valueOf(scn));
         Mockito.when(row.getChangeTime()).thenReturn(Instant.now());
+        return row;
+    }
+
+    private LogMinerEventRow getRollbackLogMinerEventRow(long scn, String transactionId, int thread) {
+        final LogMinerEventRow row = getRollbackLogMinerEventRow(scn, transactionId);
+        Mockito.when(row.getThread()).thenReturn(thread);
         return row;
     }
 
@@ -836,7 +2416,7 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
     }
 
     private LogMinerEventRow getInsertLogMinerEventRow(long scn, String transactionId, Instant changeTime, String tableName, String rowId, String dataValue) {
-        LogMinerEventRow row = Mockito.mock(LogMinerEventRow.class);
+        LogMinerEventRow row = mockLogMinerEventRow();
         Mockito.when(row.getEventType()).thenReturn(EventType.INSERT);
         Mockito.when(row.getTransactionId()).thenReturn(transactionId);
         Mockito.when(row.getScn()).thenReturn(Scn.valueOf(scn));
@@ -852,8 +2432,14 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
         return row;
     }
 
+    private LogMinerEventRow getUnparseableInsertLogMinerEventRow(long scn, String transactionId) {
+        final LogMinerEventRow row = getInsertLogMinerEventRow(scn, transactionId);
+        Mockito.when(row.getRedoSql()).thenReturn("not a DML statement");
+        return row;
+    }
+
     private LogMinerEventRow getUpdateLogMinerEventRow(long scn, String transactionId, Instant changeTime, String tableName, String rowId, String dataValue) {
-        LogMinerEventRow row = Mockito.mock(LogMinerEventRow.class);
+        LogMinerEventRow row = mockLogMinerEventRow();
         Mockito.when(row.getEventType()).thenReturn(EventType.UPDATE);
         Mockito.when(row.getTransactionId()).thenReturn(transactionId);
         Mockito.when(row.getScn()).thenReturn(Scn.valueOf(scn));
@@ -870,19 +2456,54 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
         return row;
     }
 
-    private LogMinerEventRow getRollbackToSavepointLogMinerEventRow(long scn, String transactionId, Instant changeTime, String tableName, String rowId) {
-        LogMinerEventRow row = Mockito.mock(LogMinerEventRow.class);
-        Mockito.when(row.getEventType()).thenReturn(EventType.DELETE);
+    private LogMinerEventRow getRollbackToSavepointLogMinerEventRow(long scn, String transactionId, Instant changeTime, String tableName, String rowId,
+                                                                    String dataValue) {
+        LogMinerEventRow row = mockLogMinerEventRow();
+        Mockito.when(row.getEventType()).thenReturn(EventType.UPDATE);
         Mockito.when(row.isRollbackFlag()).thenReturn(true);
         Mockito.when(row.getTransactionId()).thenReturn(transactionId);
         Mockito.when(row.getScn()).thenReturn(Scn.valueOf(scn));
         Mockito.when(row.getChangeTime()).thenReturn(changeTime);
         Mockito.when(row.getRowId()).thenReturn(rowId);
-        Mockito.when(row.getOperation()).thenReturn("DELETE");
+        Mockito.when(row.getOperation()).thenReturn("UPDATE");
         Mockito.when(row.getTableName()).thenReturn(tableName);
         Mockito.when(row.getTableId()).thenReturn(TableId.parse("ORCLPDB1.DEBEZIUM." + tableName));
         Mockito.when(row.getRedoSql()).thenReturn(
-                "delete from \"DEBEZIUM\".\"%s\" where ROWID = '%s';".formatted(tableName, rowId));
+                "update \"DEBEZIUM\".\"%s\" set \"DATA\" = %s;".formatted(tableName, dataValue));
+        Mockito.when(row.getRsId()).thenReturn("A.B.C");
+        Mockito.when(row.getTablespaceName()).thenReturn("DEBEZIUM");
+        Mockito.when(row.getUserName()).thenReturn(TestHelper.SCHEMA_USER);
+        return row;
+    }
+
+    private LogMinerEventRow getInternalLogMinerEventRow(long scn, String transactionId, String rowId, String tableName) {
+        LogMinerEventRow row = mockLogMinerEventRow();
+        Mockito.when(row.getEventType()).thenReturn(EventType.INTERNAL);
+        Mockito.when(row.getTransactionId()).thenReturn(transactionId);
+        Mockito.when(row.getScn()).thenReturn(Scn.valueOf(scn));
+        Mockito.when(row.getChangeTime()).thenReturn(Instant.now());
+        Mockito.when(row.getRowId()).thenReturn(rowId);
+        Mockito.when(row.getOperation()).thenReturn("INTERNAL");
+        if (tableName != null) {
+            Mockito.when(row.getTableName()).thenReturn(tableName);
+            Mockito.when(row.getTableId()).thenReturn(TableId.parse("ORCLPDB1.DEBEZIUM." + tableName));
+        }
+        Mockito.when(row.getRsId()).thenReturn("A.B.C");
+        return row;
+    }
+
+    private LogMinerEventRow getDdlLogMinerEventRow(long scn, String transactionId) {
+        final LogMinerEventRow row = mockLogMinerEventRow();
+        Mockito.when(row.getEventType()).thenReturn(EventType.DDL);
+        Mockito.when(row.getTransactionId()).thenReturn(transactionId);
+        Mockito.when(row.getScn()).thenReturn(Scn.valueOf(scn));
+        Mockito.when(row.getChangeTime()).thenReturn(Instant.now());
+        Mockito.when(row.getThread()).thenReturn(1);
+        Mockito.when(row.getRowId()).thenReturn("AAAAAAAAAAAAAAAAAA");
+        Mockito.when(row.getTableName()).thenReturn("TEST_TABLE");
+        Mockito.when(row.getTableId()).thenReturn(TableId.parse("ORCLPDB1.DEBEZIUM.TEST_TABLE"));
+        Mockito.when(row.getRedoSql()).thenReturn("ALTER TABLE \"DEBEZIUM\".\"TEST_TABLE\" ADD \"DATA2\" VARCHAR2(50);");
+        Mockito.when(row.getObjectId()).thenReturn(12345L);
         Mockito.when(row.getRsId()).thenReturn("A.B.C");
         Mockito.when(row.getTablespaceName()).thenReturn("DEBEZIUM");
         Mockito.when(row.getUserName()).thenReturn(TestHelper.SCHEMA_USER);
@@ -987,6 +2608,114 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
                 .build();
     }
 
+    private static MinedRow insertRow(long scn, byte[] xid) {
+        return new MinedRow(scn, EventType.INSERT, xid, false, "insert into \"DEBEZIUM\".\"ABC\"(\"ID\",\"DATA\") values ('" + scn + "','test');", null);
+    }
+
+    private static MinedRow commitRow(long scn, byte[] xid) {
+        return new MinedRow(scn, EventType.COMMIT, xid, false, "commit;", null);
+    }
+
+    private static MinedRow startRow(long scn, byte[] xid) {
+        return new MinedRow(scn, EventType.START, xid, false, "set transaction read write;", null);
+    }
+
+    /**
+     * The exception the Oracle driver raises for the message, with the vendor code of its leading {@code ORA-NNNNN}.
+     */
+    private static SQLException oracleError(String message) {
+        return new SQLException(message, null, Integer.parseInt(message.substring(4, 9)));
+    }
+
+    /**
+     * The point at which advancing the result set of a mining step fails with the given message.
+     */
+    private static MinedRow cut(String message) {
+        return new MinedRow(0L, null, null, false, message, null);
+    }
+
+    private BufferedStreamingChangeEventSource spyWithMinedRows(BufferedStreamingChangeEventSource source, MinedRow... rows) throws Exception {
+        return spyWithMinedSteps(source, List.of(rows));
+    }
+
+    /**
+     * Creates a spy of the source whose consecutive mining steps return the given rows, one list per step.
+     */
+    @SafeVarargs
+    private BufferedStreamingChangeEventSource spyWithMinedSteps(BufferedStreamingChangeEventSource source, List<MinedRow>... steps) throws Exception {
+        final BufferedStreamingChangeEventSource mock = Mockito.spy(source);
+
+        final PreparedStatement[] statements = new PreparedStatement[steps.length];
+        for (int i = 0; i < steps.length; i++) {
+            statements[i] = Mockito.mock(PreparedStatement.class);
+            if (!steps[i].isEmpty() && steps[i].get(0).eventType() == null) {
+                // A step cut before its first row fails when the query starts
+                Mockito.when(statements[i].executeQuery()).thenThrow(oracleError(steps[i].get(0).redoSql()));
+            }
+            else {
+                final ResultSet rs = minedResultSet(steps[i]);
+                Mockito.when(statements[i].executeQuery()).thenReturn(rs);
+            }
+        }
+        Mockito.doReturn(statements[0], Arrays.copyOfRange(statements, 1, statements.length, Object[].class))
+                .when(mock).createQueryStatement();
+
+        final OracleConnection connection = connectionFactory.mainConnection();
+        Mockito.doReturn("CREATE TABLE DEBEZIUM.ABC (ID primary key(9,0), data varchar2(50))")
+                .when(connection)
+                .getTableMetadataDdl(Mockito.any(TableId.class));
+
+        final Table table = OracleRelationalMetadataFactory.INSTANCE.tableEditor()
+                .tableId(TableId.parse(TestHelper.getDatabaseName() + ".DEBEZIUM.ABC"))
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("ID").create())
+                .addColumn(OracleRelationalMetadataFactory.INSTANCE.columnEditor().name("DATA").create())
+                .setPrimaryKeyNames("ID").create();
+
+        Mockito.doReturn(table)
+                .when(mock)
+                .dispatchSchemaChangeEventAndGetTableForNewConfiguredTable(Mockito.any(TableId.class));
+
+        return mock;
+    }
+
+    private static ResultSet minedResultSet(List<MinedRow> rows) throws SQLException {
+        final ResultSet rs = Mockito.mock(ResultSet.class);
+        final int[] index = { -1 };
+        Mockito.when(rs.next()).thenAnswer(invocation -> {
+            if (++index[0] >= rows.size()) {
+                return false;
+            }
+            if (rows.get(index[0]).eventType() == null) {
+                // The pass is cut here, see cut(String)
+                throw oracleError(rows.get(index[0]).redoSql());
+            }
+            return true;
+        });
+        Mockito.when(rs.getString(1)).thenAnswer(invocation -> String.valueOf(rows.get(index[0]).scn()));
+        Mockito.when(rs.getString(2)).thenAnswer(invocation -> rows.get(index[0]).redoSql());
+        Mockito.when(rs.getInt(3)).thenAnswer(invocation -> rows.get(index[0]).eventType().getValue());
+        Mockito.when(rs.getTimestamp(eq(4), any(Calendar.class))).thenAnswer(invocation -> {
+            final LocalDateTime changeTime = rows.get(index[0]).changeTime();
+            return Timestamp.valueOf(changeTime == null ? LocalDateTime.now() : changeTime);
+        });
+        // Every mined row carries an XID
+        Mockito.when(rs.getBytes(5)).thenAnswer(invocation -> rows.get(index[0]).xid());
+        Mockito.when(rs.getString(7)).thenAnswer(invocation -> rows.get(index[0]).eventType() == EventType.COMMIT ? null : "ABC");
+        Mockito.when(rs.getString(8)).thenAnswer(invocation -> rows.get(index[0]).eventType() == EventType.COMMIT ? null : "DEBEZIUM");
+        Mockito.when(rs.getString(10)).thenReturn("AAAAAAAAAAAAAAAAAB");
+        Mockito.when(rs.getInt(11)).thenAnswer(invocation -> rows.get(index[0]).rollback() ? 1 : 0);
+        return rs;
+    }
+
+    /**
+     * A row returned by a mining step, with the current time as its change time unless one is given.
+     */
+    private record MinedRow(long scn, EventType eventType, byte[] xid, boolean rollback, String redoSql, LocalDateTime changeTime) {
+        MinedRow at(LocalDateTime time) {
+            return new MinedRow(scn, eventType, xid, rollback, redoSql, time);
+        }
+    }
+
     // Helper class that permits exposing some protected methods for mocking
     protected static class BufferedStreamingChangeEventSource extends BufferedLogMinerStreamingChangeEventSource {
 
@@ -1022,10 +2751,22 @@ public abstract class AbstractBufferedLogMinerStreamingChangeEventSourceTest ext
             super.processEvent(event);
         }
 
+        @Override
+        public boolean isMiningPassIncomplete() {
+            // Necessary for assertions only
+            return super.isMiningPassIncomplete();
+        }
+
         public void setCurrentRedoThreadState(RedoThreadState state) throws Exception {
             var field = AbstractLogMinerStreamingChangeEventSource.class.getDeclaredField("currentRedoThreadState");
             field.setAccessible(true);
             field.set(this, state);
+        }
+
+        public int getDeferredTransactionCount() throws Exception {
+            var field = BufferedLogMinerStreamingChangeEventSource.class.getDeclaredField("deferredTransactions");
+            field.setAccessible(true);
+            return ((Map<?, ?>) field.get(this)).size();
         }
 
         @Override

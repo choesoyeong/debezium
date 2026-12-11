@@ -40,6 +40,7 @@ import io.debezium.relational.Tables.ColumnNameFilterFactory;
 import io.debezium.relational.Tables.TableFilter;
 import io.debezium.schema.FieldNameSelector;
 import io.debezium.schema.FieldNameSelector.FieldNamer;
+import io.debezium.service.spi.InstanceResolver;
 import io.debezium.spi.schema.DataCollectionId;
 import io.debezium.util.Strings;
 
@@ -290,6 +291,18 @@ public abstract class RelationalDatabaseConnectorConfig extends CommonConnectorC
             .withDefault(true)
             .withValidation(Field::isBoolean)
             .withDescription("Flag specifying whether built-in tables should be ignored.");
+
+    public static final Field TABLE_FILTER_EXCLUDED_CACHE_SIZE = Field.create("table.filter.excluded.cache.size")
+            .withDisplayName("Excluded table cache size")
+            .withType(Type.INT)
+            .withGroup(Field.createGroupEntry(Field.Group.FILTERS))
+            .withWidth(Width.SHORT)
+            .withImportance(Importance.LOW)
+            .withDefault(Tables.TableFilter.DEFAULT_MAX_EXCLUDED)
+            .withValidation(Field::isNonNegativeInteger)
+            .withDescription("The maximum number of excluded tables whose filter decision is cached. Beyond it the least recently used decisions are evicted "
+                    + "and evaluated again when asked for. The default of 0 keeps every decision, which is fastest, but takes memory in proportion to "
+                    + "the number of excluded tables on the server.");
 
     /**
      * A comma-separated list of regular expressions that match fully-qualified names of columns to be excluded from monitoring
@@ -569,7 +582,7 @@ public abstract class RelationalDatabaseConnectorConfig extends CommonConnectorC
     protected static final ConfigDefinition CONFIG_DEFINITION = CommonConnectorConfig.CONFIG_DEFINITION.edit()
             .group(Field.Group.CONNECTION, HOSTNAME, PORT, USER, PASSWORD, DATABASE_NAME, QUERY_TIMEOUT_MS)
             .group(Field.Group.FILTERS, TABLE_INCLUDE_LIST, TABLE_EXCLUDE_LIST, TABLE_IGNORE_BUILTIN, COLUMN_EXCLUDE_LIST, COLUMN_INCLUDE_LIST, SCHEMA_INCLUDE_LIST,
-                    SCHEMA_EXCLUDE_LIST, DATABASE_INCLUDE_LIST, DATABASE_EXCLUDE_LIST)
+                    SCHEMA_EXCLUDE_LIST, DATABASE_INCLUDE_LIST, DATABASE_EXCLUDE_LIST, TABLE_FILTER_EXCLUDED_CACHE_SIZE)
             .group(Field.Group.CONNECTOR, DECIMAL_HANDLING_MODE, TIME_PRECISION_MODE, INCLUDE_SCHEMA_CHANGES, INCLUDE_SCHEMA_COMMENTS)
             .group(Field.Group.CONNECTOR_ADVANCED, MSG_KEY_COLUMNS, MASK_COLUMN_WITH_HASH, MASK_COLUMN, TRUNCATE_COLUMN, PROPAGATE_COLUMN_SOURCE_TYPE,
                     PROPAGATE_DATATYPE_SOURCE_TYPE, SCHEMA_STORAGE_CLASS, TABLE_STORAGE_CLASS)
@@ -584,6 +597,7 @@ public abstract class RelationalDatabaseConnectorConfig extends CommonConnectorC
     private final TemporalPrecisionMode temporalPrecisionMode;
     private final KeyMapper keyMapper;
     private final TableIdToStringMapper tableIdMapper;
+    private final boolean useCatalogBeforeSchema;
     private final JdbcConfiguration jdbcConfig;
     private final String heartbeatActionQuery;
     private final FieldNamer<Column> fieldNamer;
@@ -597,6 +611,7 @@ public abstract class RelationalDatabaseConnectorConfig extends CommonConnectorC
         this.temporalPrecisionMode = TemporalPrecisionMode.parse(config.getString(TIME_PRECISION_MODE));
         this.keyMapper = CustomKeyMapper.getInstance(config.getString(MSG_KEY_COLUMNS), tableIdMapper);
         this.tableIdMapper = tableIdMapper;
+        this.useCatalogBeforeSchema = useCatalogBeforeSchema;
 
         this.jdbcConfig = JdbcConfiguration.adapt(
                 config.subset(ConfigurationNames.DATABASE_CONFIG_PREFIX, true).merge(config.subset(DRIVER_CONFIG_PREFIX, true)));
@@ -723,6 +738,13 @@ public abstract class RelationalDatabaseConnectorConfig extends CommonConnectorC
         return tableIdMapper;
     }
 
+    /**
+     * Whether the first of two parts of a table id is the catalog rather than the schema.
+     */
+    public boolean useCatalogBeforeSchema() {
+        return useCatalogBeforeSchema;
+    }
+
     private static int validateTableExcludeList(Configuration config, Field field, ValidationOutput problems) {
         return ConnectorConfigValidationHelper.validateExcludeField(config, TABLE_INCLUDE_LIST, TABLE_EXCLUDE_LIST, problems);
     }
@@ -802,6 +824,18 @@ public abstract class RelationalDatabaseConnectorConfig extends CommonConnectorC
     }
 
     /**
+     * The factory that creates this connector's column and table editors. Connectors that carry
+     * additional metadata on their columns or tables override this to return their own factory;
+     * a stateless factory is a singleton, one that depends on configuration is built once and
+     * cached by the overriding config.
+     *
+     * @return the metadata factory; never {@code null}
+     */
+    public RelationalMetadataFactory getRelationalMetadataFactory() {
+        return DefaultRelationalMetadataFactory.INSTANCE;
+    }
+
+    /**
      * Creates and configures a schema storage instance.
      *
      * @param tableIdCaseInsensitive whether table identifiers should be treated case-insensitively
@@ -809,7 +843,8 @@ public abstract class RelationalDatabaseConnectorConfig extends CommonConnectorC
      */
     @SuppressWarnings("unchecked")
     public TableMappingStorage<TableSchema> createSchemaStorage(boolean tableIdCaseInsensitive) {
-        TableMappingStorage<TableSchema> storage = getConfig().getInstance(SCHEMA_STORAGE_CLASS, TableMappingStorage.class);
+        TableMappingStorage<TableSchema> storage = serviceRegistry.getService(InstanceResolver.class)
+                .resolve(TableMappingStorage.class, SCHEMA_STORAGE_CLASS.name(), () -> getConfig().getInstance(SCHEMA_STORAGE_CLASS, TableMappingStorage.class));
         storage.configure(this, tableIdCaseInsensitive, TableMappingStorage.Type.SCHEMAS);
         return storage;
     }
@@ -822,7 +857,8 @@ public abstract class RelationalDatabaseConnectorConfig extends CommonConnectorC
      */
     @SuppressWarnings("unchecked")
     public TableMappingStorage<Table> createTableStorage(boolean tableIdCaseInsensitive) {
-        TableMappingStorage<Table> storage = getConfig().getInstance(TABLE_STORAGE_CLASS, TableMappingStorage.class);
+        TableMappingStorage<Table> storage = serviceRegistry.getService(InstanceResolver.class)
+                .resolve(TableMappingStorage.class, TABLE_STORAGE_CLASS.name(), () -> getConfig().getInstance(TABLE_STORAGE_CLASS, TableMappingStorage.class));
         storage.configure(this, tableIdCaseInsensitive, TableMappingStorage.Type.TABLES);
         return storage;
     }

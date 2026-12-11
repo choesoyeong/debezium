@@ -8,6 +8,8 @@ package io.debezium.connector.mysql.antlr;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import io.debezium.connector.binlog.util.StringLiteralParser;
+
 /**
  * Converts double-quoted string literals to single-quoted strings in MySQL DDL.
  * The Oracle MySQL grammar uses ANSI_QUOTES mode (double quotes = identifiers),
@@ -28,7 +30,6 @@ public class DdlNormalizer {
     // Regex group indices for clarity
     private static final int COMMENT_GROUP = 1;
     private static final int SINGLE_QUOTED_STRING_GROUP = 2;
-    private static final int DOUBLE_QUOTED_STRING_GROUP = 3;
     private static final int BACKTICK_IDENTIFIER_GROUP = 4;
 
     /**
@@ -41,9 +42,16 @@ public class DdlNormalizer {
      */
     private static final Pattern QUOTED_LITERAL_PATTERN = Pattern.compile("""
             (--[^\\n]*|#[^\\n]*|/\\*(?!!).*?\\*/)\
-            |('(?:''|[^'\\\\]|\\\\.)*')\
-            |"((?:[^"\\\\]|\\\\.|"")*)"\
-            |(`(?:``|[^`])*`)""",
+            |('(?:''|[^'\\\\]|\\\\.)*+')\
+            |"((?:[^"\\\\]|\\\\.|"")*+)"\
+            |(`(?:``|[^`])*+`)""",
+            Pattern.DOTALL);
+
+    private static final Pattern QUOTED_LITERAL_NO_BACKSLASH_ESCAPES_PATTERN = Pattern.compile("""
+            (--[^\\n]*|#[^\\n]*|/\\*(?!!).*?\\*/)\
+            |('(?:''|[^'])*+')\
+            |"((?:[^"]|"")*+)"\
+            |(`(?:``|[^`])*+`)""",
             Pattern.DOTALL);
 
     /**
@@ -137,6 +145,23 @@ public class DdlNormalizer {
             Pattern.CASE_INSENSITIVE);
 
     /**
+     * Matches the tail of a key part, i.e. everything after the column name: an optional prefix
+     * length ({@code (10)}) and {@code ASC}/{@code DESC} direction, followed by the {@code ,} or
+     * {@code )} that closes it. This is the tail of key parts such as {@code url}, {@code url(10)}
+     * and {@code url DESC}.
+     */
+    private static final String KEY_PART_END = "\\s*(?:\\(\\d+\\))?\\s*(?:ASC|DESC)?\\s*[,)]";
+
+    /**
+     * Matches key part positions: a restricted keyword used as a column name inside an index or
+     * constraint key list, e.g. {@code CREATE INDEX i ON t(url)}, {@code ADD INDEX i (url, x)},
+     * {@code PRIMARY KEY (url)} and {@code FOREIGN KEY (url) REFERENCES ...}.
+     */
+    private static final Pattern KEY_PART_CONTEXT_PATTERN = Pattern.compile(
+            "([(,]\\s*)(" + KEYWORDS_REQUIRING_BACKTICKS + ")\\b(?=" + KEY_PART_END + ")",
+            Pattern.CASE_INSENSITIVE);
+
+    /**
      * Labels in stored routines: {@code <keyword>:}.
      */
     private static final Pattern LABEL_CONTEXT_PATTERN = Pattern.compile(
@@ -170,11 +195,19 @@ public class DdlNormalizer {
      * @return Normalized DDL, or the original input if null or empty
      */
     public static String normalize(String ddlContent, boolean ansiQuotesMode) {
+        return normalize(ddlContent, ansiQuotesMode, false);
+    }
+
+    /**
+     * Normalizes DDL using the server's quote and backslash escape modes.
+     */
+    public static String normalize(String ddlContent, boolean ansiQuotesMode, boolean noBackslashEscapes) {
         if (ddlContent == null || ddlContent.isEmpty()) {
             return ddlContent;
         }
 
-        Matcher matcher = QUOTED_LITERAL_PATTERN.matcher(ddlContent);
+        final var pattern = noBackslashEscapes ? QUOTED_LITERAL_NO_BACKSLASH_ESCAPES_PATTERN : QUOTED_LITERAL_PATTERN;
+        Matcher matcher = pattern.matcher(ddlContent);
         StringBuilder normalized = new StringBuilder(ddlContent.length());
         int lastEnd = 0;
 
@@ -187,7 +220,7 @@ public class DdlNormalizer {
                 preserveOriginal(matcher, normalized);
             }
             else {
-                convertToSingleQuoted(matcher, normalized);
+                convertToSingleQuoted(matcher, normalized, noBackslashEscapes);
             }
             lastEnd = matcher.end();
         }
@@ -215,17 +248,16 @@ public class DdlNormalizer {
     /**
      * Converts a double-quoted string to single-quoted, escaping apostrophes.
      */
-    private static void convertToSingleQuoted(Matcher matcher, StringBuilder result) {
-        String escapedContent = matcher.group(DOUBLE_QUOTED_STRING_GROUP).replace("'", "''");
-        result.append("'").append(escapedContent).append("'");
+    private static void convertToSingleQuoted(Matcher matcher, StringBuilder result, boolean noBackslashEscapes) {
+        result.append(StringLiteralParser.normalizeQuotes(matcher.group(), noBackslashEscapes));
     }
 
     /**
      * Adds backticks around the {@code KEYWORDS_REQUIRING_BACKTICKS} entries when used as
      * identifiers (not as keywords).
      * Targets specific contexts: table names, column clauses, column definitions,
-     * index/constraint names, schema object names (database, view, trigger, routine,
-     * event, partition) and labels.
+     * index/constraint names, index/constraint key parts, schema object names (database,
+     * view, trigger, routine, event, partition) and labels.
      * Only ever invoked on the plain SQL segments between comments, string literals and
      * quoted identifiers, so their content is never rewritten.
      */
@@ -236,6 +268,7 @@ public class DdlNormalizer {
 
         String result = IDENTIFIER_CONTEXT_PATTERN.matcher(ddl).replaceAll("$1 `$2`");
         result = COLUMN_DEFINITION_CONTEXT_PATTERN.matcher(result).replaceAll("`$1` $2");
+        result = KEY_PART_CONTEXT_PATTERN.matcher(result).replaceAll("$1`$2`");
         result = LABEL_CONTEXT_PATTERN.matcher(result).replaceAll("`$1`:");
 
         return result;

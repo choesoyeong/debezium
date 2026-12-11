@@ -22,6 +22,7 @@ import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
@@ -31,6 +32,7 @@ import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.debezium.function.BlockingRunnable;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.monitor.OffsetActivityMonitor;
@@ -51,7 +53,7 @@ import io.debezium.util.ElapsedTimeStrategy;
  * <p>A {@link StreamingChangeEventSource} based on SQL Server change data capture functionality.
  * A main loop polls database DDL change and change data tables and turns them into change events.</p>
  *
- * <p>The connector uses CDC functionality of SQL Server that is implemented as as a process that monitors
+ * <p>The connector uses CDC functionality of SQL Server that is implemented as a process that monitors
  * source table and write changes from the table into the change table.</p>
  *
  * <p>The main loop keeps a pointer to the LSN of changes that were already processed. It queries all change
@@ -104,6 +106,14 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
     private final Map<SqlServerPartition, SqlServerStreamingExecutionContext> streamingExecutionContexts;
     private final Map<SqlServerPartition, Set<SqlServerChangeTable>> changeTablesWithKnownStopLsn = new HashMap<>();
 
+    /**
+     * Notifications produced while committing offsets. They are sent from the streaming thread on the next
+     * iteration, because the commit path runs on the polling thread, which is the change event queue's only
+     * consumer. Enqueueing a notification from there can deadlock when the queue is full, for example during
+     * a blocking snapshot. See debezium/dbz#3224.
+     */
+    private final Queue<Notification> pendingNotifications = new ConcurrentLinkedQueue<>();
+
     private ElapsedTimeStrategy endTransactionTimer;
     private boolean checkAgent;
     private SqlServerOffsetContext effectiveOffset;
@@ -152,22 +162,10 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
         throw new UnsupportedOperationException("Currently unsupported by the SQL Server connector");
     }
 
-    private TxLogPosition resumePosition(TxLogPosition position) {
-        final boolean commandIdExists = position.getCommandId() != null;
-
-        // direct and function mode orders change events differently hence a mode change contains a risk of data loss.
-        // To prevent data loss, we re-read the last transaction in full if the mode changes.
-        if ((directMode && commandIdExists) || (!directMode && !commandIdExists)) {
-            return position;
-        }
-
-        LOGGER.info("Offset {} and query mode {} indicates a change in mode, so the last transaction is streamed again", position,
-                connectorConfig.getDataQueryMode());
-        return TxLogPosition.valueOf(position.getCommitLsn(), directMode ? -1 : null);
-    }
-
     @Override
     public boolean executeIteration(ChangeEventSourceContext context, SqlServerPartition partition, SqlServerOffsetContext offsetContext) {
+
+        flushPendingNotifications();
 
         if (!snapshotterService.getSnapshotter().shouldStream()) {
             LOGGER.info("Streaming is disabled for snapshot mode {}", snapshotterService.getSnapshotter().name());
@@ -179,11 +177,15 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
         this.effectiveOffset = offsetContext;
 
         try {
+            final boolean firstPoll = !streamingExecutionContexts.containsKey(partition);
+            final TxLogPosition resumePosition = firstPoll
+                    ? offsetContext.getResumePosition(directMode)
+                    : offsetContext.getChangePosition();
             final SqlServerStreamingExecutionContext streamingExecutionContext = streamingExecutionContexts.getOrDefault(partition,
                     new SqlServerStreamingExecutionContext(
                             new PriorityQueue<>(Comparator.comparing(SqlServerChangeTable::getStopLsn)),
                             new AtomicReference<>(),
-                            offsetContext.getChangePosition(),
+                            resumePosition,
                             new AtomicBoolean(false),
                             // LSN should be increased for the first run only immediately after snapshot completion
                             // otherwise we might skip an incomplete transaction after restart
@@ -191,10 +193,14 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
 
             TxLogPosition lastProcessedPositionOnStart = offsetContext.getChangePosition();
 
-            if (!streamingExecutionContexts.containsKey(partition)) {
+            if (firstPoll) {
                 streamingExecutionContexts.put(partition, streamingExecutionContext);
                 LOGGER.info("Last position recorded in offsets is {}[{}]", offsetContext.getChangePosition(), offsetContext.getEventSerialNo());
-                lastProcessedPositionOnStart = resumePosition(lastProcessedPositionOnStart);
+                lastProcessedPositionOnStart = resumePosition;
+                if (directMode && offsetContext.getChangePosition().getCommandId() == null) {
+                    LOGGER.info("Offset {} has no command id; re-reading the last transaction from {}",
+                            offsetContext.getChangePosition(), resumePosition);
+                }
             }
 
             final Queue<SqlServerChangeTable> schemaChangeCheckpoints = streamingExecutionContext.getSchemaChangeCheckpoints();
@@ -390,11 +396,11 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
                                                 connectorConfig));
                         tableWithSmallestLsn.next();
                     }
-                    streamingExecutionContext.setLastProcessedPosition(TxLogPosition.valueOf(toLsn, directMode ? -1 : null));
+                    streamingExecutionContext.setLastProcessedPosition(TxLogPosition.valueOf(toLsn, -1));
                     // Terminate the transaction otherwise CDC could not be disabled for tables
                     dataConnection.rollback();
                     if (!anyData) {
-                        offsetContext.setChangePosition(TxLogPosition.valueOf(toLsn, directMode ? -1 : null), 0);
+                        offsetContext.setChangePosition(TxLogPosition.valueOf(toLsn, -1), 0);
                         dispatcher.dispatchHeartbeatEvent(partition, offsetContext);
                     }
                 }
@@ -489,10 +495,26 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
             LOGGER.info("Migration skipped, no table schema changes detected.");
             return;
         }
-        dispatcher.dispatchSchemaChangeEvent(partition, offsetContext, newTable.getSourceTableId(),
-                new SqlServerSchemaChangeEventEmitter(partition, offsetContext, newTable, tableSchema, schema,
-                        SchemaChangeEventType.ALTER));
+        withCaptureStartPosition(offsetContext, newTable,
+                () -> dispatcher.dispatchSchemaChangeEvent(partition, offsetContext, newTable.getSourceTableId(),
+                        new SqlServerSchemaChangeEventEmitter(partition, offsetContext, newTable, tableSchema, schema,
+                                SchemaChangeEventType.ALTER)));
         newTable.setSourceTable(tableSchema);
+    }
+
+    static void withCaptureStartPosition(SqlServerOffsetContext offsetContext, SqlServerChangeTable newTable, BlockingRunnable action)
+            throws InterruptedException {
+        final TxLogPosition currentPosition = offsetContext.getChangePosition();
+        final long eventSerialNo = offsetContext.getEventSerialNo();
+        // The schema-change record is emitted at the capture start so it sorts after the last old-structure row.
+        // If that record is the last committed offset, a restart re-reads from the capture start. That duplicates one poll. It does not drop rows.
+        offsetContext.assignChangePosition(TxLogPosition.valueOf(newTable.getStartLsn(), newTable.getStartLsn(), currentPosition.getCommandId()), 0);
+        try {
+            action.run();
+        }
+        finally {
+            offsetContext.assignChangePosition(currentPosition, eventSerialNo);
+        }
     }
 
     private SqlServerChangeTable[] processErrorFromChangeTableQuery(String databaseName, SQLException exception,
@@ -533,6 +555,9 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
         if (includeListChangeTables.isEmpty()) {
             LOGGER.warn(
                     "No table on connector's include list has enabled CDC, tables on include list do not contain any table with CDC enabled or no table match the include/exclude filter(s)");
+        }
+        else {
+            LOGGER.debug("Tables with CDC enabled that are on the connector's table include list: {}", includeListChangeTables.keySet());
         }
 
         final List<SqlServerChangeTable> tables = new ArrayList<>();
@@ -630,7 +655,9 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
                 additionalData.put("commit_lsn", commitLsn.toString());
                 additionalData.putAll(partition.getSourcePartition());
 
-                notificationService.notify(Notification.Builder.builder()
+                // Deferred to the streaming thread: this method runs on the polling thread, which is the
+                // change event queue's only consumer, so notifying from here could deadlock on a full queue.
+                pendingNotifications.add(Notification.Builder.builder()
                         .withId(UUID.randomUUID().toString())
                         .withAggregateType("Capture Instance")
                         .withType("COMPLETED")
@@ -644,6 +671,18 @@ public class SqlServerStreamingChangeEventSource implements StreamingChangeEvent
                         "Complete reading from change table {} as the committed change lsn ({}) is greater than the table's stop lsn ({})",
                         table, offset, table.getStopLsn().toString());
             }
+        }
+    }
+
+    /**
+     * Sends the notifications deferred by {@link #commitOffset(Map, Map)}. This must run on the streaming
+     * thread, which is a regular producer of the change event queue, so that blocking on a full queue only
+     * applies back-pressure to streaming instead of deadlocking the connector.
+     */
+    private void flushPendingNotifications() {
+        Notification notification;
+        while ((notification = pendingNotifications.poll()) != null) {
+            notificationService.notify(notification);
         }
     }
 

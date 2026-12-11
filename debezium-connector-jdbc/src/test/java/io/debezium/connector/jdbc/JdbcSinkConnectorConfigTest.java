@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -180,6 +181,16 @@ public class JdbcSinkConnectorConfigTest extends AbstractBaseJdbcSinkTest {
     }
 
     @Test
+    @FixFor("debezium/dbz#2909")
+    public void testSingleStoreGeometryRepairIsOptIn() {
+        final Map<String, String> properties = connectionProperties();
+        assertThat(new JdbcSinkConnectorConfig(properties).isSingleStoreGeometryRepairEnabled()).isFalse();
+
+        properties.put(JdbcSinkConnectorConfig.SINGLESTORE_GEOMETRY_REPAIR_ENABLED, "true");
+        assertThat(new JdbcSinkConnectorConfig(properties).isSingleStoreGeometryRepairEnabled()).isTrue();
+    }
+
+    @Test
     public void testStarRocksCatalogNameConfiguresInitialSql() {
         final Map<String, String> properties = connectionProperties();
         properties.put(JdbcSinkConnectorConfig.STARROCKS_CATALOG_NAME, "external_catalog");
@@ -314,6 +325,29 @@ public class JdbcSinkConnectorConfigTest extends AbstractBaseJdbcSinkTest {
         assertThat(ormProperties.get(AvailableSettings.JAKARTA_JDBC_URL)).isEqualTo("jdbc://url");
         assertThat(ormProperties.get(AvailableSettings.JAKARTA_JDBC_USER)).isEqualTo("user");
         assertThat(ormProperties.get(AvailableSettings.JAKARTA_JDBC_PASSWORD)).isNull(); // Password should be null
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2950")
+    public void testDefaultConnectionPoolTimeoutIsInSeconds() {
+        final JdbcSinkConnectorConfig config = getConfig(connectionProperties());
+
+        final String timeout = config.getHibernateConfiguration().getProperty(AvailableSettings.AGROAL_IDLE_TIMEOUT);
+
+        assertThat(Duration.parse(timeout)).isEqualTo(Duration.ofSeconds(1800));
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2950")
+    public void testConfiguredConnectionPoolTimeoutIsInSeconds() {
+        final Map<String, String> properties = connectionProperties();
+        properties.put(JdbcSinkConnectorConfig.CONNECTION_POOL_TIMEOUT, "60");
+
+        final JdbcSinkConnectorConfig config = getConfig(properties);
+
+        final String timeout = config.getHibernateConfiguration().getProperty(AvailableSettings.AGROAL_IDLE_TIMEOUT);
+
+        assertThat(Duration.parse(timeout)).isEqualTo(Duration.ofSeconds(60));
     }
 
     // @Test

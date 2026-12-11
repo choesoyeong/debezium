@@ -100,6 +100,12 @@ The following list describes select fields in the preceding initial snapshot not
 `type`::
 The `type` field can contain one of the following values:
 
+* `STARTED`
+* `DATA_COLLECTIONS_RESOLVED`
+* `IN_PROGRESS`
+* `TABLE_CHUNK_IN_PROGRESS`
+* `TABLE_CHUNK_COMPLETED`
+* `TABLE_SCAN_COMPLETED`
 * `COMPLETED`
 * `ABORTED`
 * `SKIPPED`
@@ -123,6 +129,23 @@ a|[source, json]
       "timestamp": "1695817046353"
 }
 ----
+|DATA_COLLECTIONS_RESOLVED
+a|[source, json]
+----
+{
+   "id":"2b6f0f2e-61c5-4d7c-9e3a-6c1f8b2d4e10",
+   "aggregate_type":"Initial Snapshot",
+   "type":"DATA_COLLECTIONS_RESOLVED",
+   "additional_data":{
+      "connector_name":"my-connector",
+      "data_collections":"table1, table2"
+   },
+   "timestamp": "1695817046353"
+}
+----
+{prodname} sends this notification after it determines which data collections the snapshot includes, and before it starts to read data from them.
+The `data_collections` field lists the data collections that the snapshot captures.
+
 |IN_PROGRESS
 a|[source, json]
 ----
@@ -139,6 +162,54 @@ a|[source, json]
 }
 ----
 The field `data_collection` is not supported for the MongoDB connector.
+
+|TABLE_CHUNK_IN_PROGRESS
+a|[source, json]
+----
+{
+   "id":"9c4e1a7b-0d3f-4f2a-8b6e-5a2c7d9e1f34",
+   "aggregate_type":"Initial Snapshot",
+   "type":"TABLE_CHUNK_IN_PROGRESS",
+   "additional_data":{
+      "connector_name":"my-connector",
+      "current_collection_in_progress":"table1",
+      "chunk_index":"0",
+      "total_chunks":"4",
+      "total_rows_scanned":"0"
+   },
+   "timestamp": "1695817046353"
+}
+----
+{prodname} sends this notification when it starts to read a chunk of a table during a chunk-based parallel snapshot.
+Chunk notifications are sent only when the snapshot is divided into chunks, that is, when `snapshot.max.threads` or `snapshot.max.threads.multiplier` is greater than `1`, and `legacy.snapshot.max.threads` is not enabled.
+
+`chunk_index`:: The index of the chunk that the connector starts to read, from `0` up to `total_chunks` minus `1`.
+`total_chunks`:: The number of chunks that the connector divides the table into.
+`total_rows_scanned`:: The number of rows that the connector has read from the table so far.
+
+|TABLE_CHUNK_COMPLETED
+a|[source, json]
+----
+{
+   "id":"4f8d2c6a-7e1b-4a9d-b3c5-0e6f9a2d8b71",
+   "aggregate_type":"Initial Snapshot",
+   "type":"TABLE_CHUNK_COMPLETED",
+   "additional_data":{
+      "connector_name":"my-connector",
+      "data_collections":"table1, table2",
+      "scanned_collection":"table1",
+      "chunk_index":"0",
+      "total_chunks":"4",
+      "status":"SUCCEEDED"
+   },
+   "timestamp": "1695817046353"
+}
+----
+{prodname} sends this notification after it finishes reading a chunk of a table during a chunk-based parallel snapshot.
+The `chunk_index` and `total_chunks` fields have the same meaning as in the `TABLE_CHUNK_IN_PROGRESS` notification.
+Because chunks are read in parallel, chunk notifications for the same table might not arrive in `chunk_index` order.
+The last chunk of a table always completes after the other chunks of that table.
+After the last chunk completes, the connector sends a `TABLE_SCAN_COMPLETED` notification for the table.
 
 |TABLE_SCAN_COMPLETED
 a|[source, json]
@@ -228,6 +299,23 @@ a|[source, json]
       "timestamp": "1695817046353"
 }
 ----
+|Data collections resolved
+a|[source, json]
+----
+{
+   "id":"7a3d5e91-2c4b-4f6a-9d8e-1b0c3f5a7e26",
+   "aggregate_type":"Incremental Snapshot",
+   "type":"DATA_COLLECTIONS_RESOLVED",
+   "additional_data":{
+      "connector_name":"my-connector",
+      "data_collections":"table1, table2"
+   },
+   "timestamp": "1695817046353"
+}
+----
+{prodname} sends this notification right after the `STARTED` notification, when it has determined which data collections the incremental snapshot includes.
+The `data_collections` field lists the data collections that the snapshot captures.
+
 |Paused
 a|[source, json]
 ----
@@ -281,11 +369,25 @@ a|[source, json]
       "data_collections":"table1, table2",
       "current_collection_in_progress":"table1",
       "maximum_key":"100",
-      "last_processed_key":"50"
+      "last_processed_key":"50",
+      "total_rows":"100",
+      "total_chunks":"10",
+      "chunk_index":"5"
    },
    "timestamp": "1695817046353"
 }
 ----
+The `total_rows`, `total_chunks`, and `chunk_index` fields let you report the progress of the scan for the current data collection:
+
+`total_rows`:: A best-effort estimate of the total number of rows in the data collection that is currently being snapshotted.
+{prodname} uses the database's own metadata statistics when they are available, and otherwise falls back to a bounded count.
+Because the value is an estimate, it might not exactly match the number of rows that are ultimately scanned.
+`total_chunks`:: The number of chunks that are required to complete the scan, derived from `total_rows` and the configured `incremental.snapshot.chunk.size`.
+`chunk_index`:: The number of chunks that have been completed so far for the current data collection, from `1` up to `total_chunks`.
+The reported progress never exceeds 100 percent.
+
+These fields are present only when {prodname} can establish an estimate for the data collection; if it cannot, the fields are omitted.
+
 |Snapshot completed for a table
 a|[source, json]
 ----
@@ -298,11 +400,16 @@ a|[source, json]
       "data_collection":"table1, table2",
       "scanned_collection":"table1",
       "total_rows_scanned":"100",
+      "total_rows":"100",
       "status":"SUCCEEDED"
    },
    "timestamp": "1695817046353"
 }
 ----
+The `total_rows` field reports the best-effort estimate of the total number of rows in the data collection.
+It is present only on a successful scan completion (`status` is `SUCCEEDED`) and only when {prodname} can establish an estimate for the data collection.
+Because the value is an estimate, it might differ slightly from `total_rows_scanned`, which reports the exact number of rows that were scanned.
+
 In the preceding example, the `additional_data.status` field can contain one of the following values:
 
 `EMPTY`:: The table contains no values.
@@ -341,10 +448,12 @@ By default, the following notification channels are available:
 * `sink`
 * `log`
 * `jmx`
+* `http`
 
 [IMPORTANT]
 ====
-To use the `sink` notification channel, you must also set the `notification.sink.topic.name` configuration property to the name of the topic where you want {prodname} to send notifications.
+* To use the `sink` notification channel, you must also set the `notification.sink.topic.name` configuration property to the name of the topic where you want {prodname} to send notifications.
+* To use the `http` notification channel, you must also set the `notification.http.url` configuration property to specify the HTTP endpoint URL where notifications will be sent.
 ====
 
 // Type: procedure
@@ -369,6 +478,115 @@ To discard a notification, call the `reset` operation on the bean.
 
 The notifications are also exposed as a JMX notification with type `debezium.notification`.
 To enable an application to listen for the JMX notifications that an MBean emits,  link:https://docs.oracle.com/javase/tutorial/jmx/notifs/index.html[subscribe the application to the notifications].
+
+// Type: procedure
+// ModuleID: enabling-debezium-notifications-to-report-events-via-log
+// Title: Enabling {prodname} notifications to report events via logging
+[id="access-debezium-log-notifications"]
+=== Configuring log notifications
+
+To enable {prodname} to deliver notifications via the application log, add `log` to the `notification.enabled.channels` property in the connector configuration.
+
+The log notification channel writes notifications to the connector's log output using the SLF4J logging framework.
+Each notification is logged at INFO level with the prefix `[Notification Service]`.
+
+==== Log notification behavior
+
+* Notifications are written synchronously to the log as they occur.
+* No additional configuration properties are required for the log channel.
+* The log output includes the complete notification object with all fields (id, aggregate_type, type, additional_data, timestamp).
+* Log notifications are useful for debugging and monitoring connector behavior without requiring external infrastructure.
+
+// Type: procedure
+// ModuleID: enabling-debezium-notifications-to-report-events-via-sink
+// Title: Enabling {prodname} notifications to report events via Kafka sink
+[id="access-debezium-sink-notifications"]
+=== Configuring sink notifications
+
+To enable {prodname} to deliver notifications via a Kafka topic, complete the following configuration steps:
+
+1. Add `sink` to the `notification.enabled.channels` property in the connector configuration.
+2. Set the `notification.sink.topic.name` property to specify the target Kafka topic name.
+
+The sink notification channel sends notifications through the Kafka Connect API to a configured topic.
+Each notification is sent as a Kafka message with a structured key and value.
+
+==== Sink notification configuration properties
+
+The following table describes the configuration properties for the sink notification channel:
+
+|===
+|Property |Required |Default |Description
+
+|`notification.sink.topic.name`
+|Yes
+|No default
+|The name of the Kafka topic where notifications will be sent. Required when `sink` is in the list of enabled channels.
+|===
+
+==== Sink notification behavior
+
+* Notifications are sent as Kafka Connect SourceRecords to the configured topic.
+* Each notification has a structured key containing the notification ID.
+* The notification value includes all notification fields: id, type, aggregate_type, additional_data, and timestamp.
+* Notifications are sent through the connector's change event queue for reliable delivery.
+* The sink channel is useful for integrating notifications with downstream systems that consume Kafka topics.
+
+// Type: procedure
+// ModuleID: enabling-debezium-notifications-to-report-events-via-http
+// Title: Enabling {prodname} notifications to report events via HTTP
+[id="access-debezium-http-notifications"]
+=== Configuring HTTP notifications
+
+To enable {prodname} to deliver notifications via HTTP POST requests, complete the following configuration steps:
+
+1. Add `http` to the `notification.enabled.channels` property in the connector configuration.
+2. Set the `notification.http.url` property to specify the target HTTP endpoint URL.
+3. Optionally configure additional HTTP notification properties as needed.
+
+The HTTP notification channel delivers notifications by POSTing a JSON representation to the configured URL.
+It uses SSRF-hardened HTTP transport with exponential-backoff retry logic to ensure reliable delivery.
+
+==== HTTP notification configuration properties
+
+The following table describes the configuration properties for the HTTP notification channel:
+
+|===
+|Property |Required |Default |Description
+
+|`notification.http.url`
+|Yes
+|No default
+|The URL to which notifications are POSTed as JSON. Must be a valid http(s) URL with a host. Required when `http` is in the list of enabled channels.
+
+|`notification.http.timeout.ms`
+|No
+|`5000`
+|Connect and read timeout, in milliseconds, for HTTP notification delivery.
+
+|`notification.http.retries`
+|No
+|`2`
+|Number of retries after the first failed HTTP notification delivery attempt. Terminal notifications (COMPLETED/ABORTED/SKIPPED) are always retried at least 3 times.
+
+|`notification.http.allow.private.networks`
+|No
+|`false`
+|When `true`, the SSRF guard permits notification URLs that resolve to loopback, site-local, or link-local addresses (e.g., an in-cluster Service). Defaults to `false` so only public addresses are allowed.
+
+|`notification.http.authorization`
+|No
+|No default
+|The complete value of the Authorization header sent with every HTTP notification request, e.g., `Bearer <token>` or `Basic <base64>`. Omitted when unset.
+|===
+
+==== HTTP notification delivery behavior
+
+* Notifications are delivered asynchronously on a dedicated single-threaded executor to prevent blocking the connector pipeline.
+* If the delivery queue is full (capacity: 1000), excess notifications are dropped rather than applying back-pressure.
+* Terminal notifications (COMPLETED, ABORTED, SKIPPED) receive higher retry priority because they are not self-correcting.
+* Failed deliveries are logged at WARN level for progress notifications and ERROR level for terminal notifications.
+* The HTTP client includes SSRF protection to prevent requests to private networks unless explicitly allowed.
 
 ifdef::community[]
 //   Type: assembly

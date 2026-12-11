@@ -5,12 +5,14 @@
  */
 package io.debezium.relational;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -39,6 +41,9 @@ public final class Tables {
     @FunctionalInterface
     public interface TableFilter extends DataCollectionFilter<TableId> {
 
+        /** The excluded decisions a caching filter keeps unless configured otherwise: 0 means all of them. */
+        int DEFAULT_MAX_EXCLUDED = 0;
+
         /**
          * Determines whether the given table should be included in the current {@link DatabaseSchema}.
          */
@@ -66,25 +71,75 @@ public final class Tables {
          * @return a caching filter
          */
         static TableFilter cached(TableFilter filter) {
-            return new CachingTableFilter(filter);
+            return cached(filter, DEFAULT_MAX_EXCLUDED);
+        }
+
+        /**
+         * Creates a {@link TableFilter} that caches the results of the given filter, keeping at most the given
+         * number of excluded decisions.
+         *
+         * @param filter the filter to wrap; may not be null
+         * @param maxExcluded how many excluded decisions to keep, the least recently used one is evicted beyond that;
+         *            0 keeps them all
+         * @return a caching filter
+         */
+        static TableFilter cached(TableFilter filter, int maxExcluded) {
+            return new CachingTableFilter(filter, maxExcluded);
         }
     }
 
     /**
      * A {@link TableFilter} that caches the results of another filter.
+     * <p>
+     * The results are cached by the parts of the table ids rather than by the table ids themselves: table ids are
+     * equal when their string representations are, e.g. a table {@code tab} in catalog {@code c} and one in schema
+     * {@code c}, whereas a filter may well include only one of them.
      */
     private static final class CachingTableFilter implements TableFilter {
 
-        private final TableFilter delegate;
-        private final ConcurrentMap<TableId, Boolean> cache = new ConcurrentHashMap<>();
+        private record CacheKey(String catalog, String schema, String table) {
 
-        CachingTableFilter(TableFilter delegate) {
+            CacheKey(TableId tableId) {
+                this(tableId.catalog(), tableId.schema(), tableId.table());
+            }
+        }
+
+        private final TableFilter delegate;
+        private final Set<CacheKey> included = ConcurrentHashMap.newKeySet();
+        private final Map<CacheKey, Boolean> excluded;
+
+        CachingTableFilter(TableFilter delegate, int maxExcluded) {
             this.delegate = Objects.requireNonNull(delegate);
+            // a snapshot asks about every table on the server, so the excluded decisions can be bounded
+            this.excluded = maxExcluded > 0 ? Collections.synchronizedMap(newLruMap(maxExcluded)) : new ConcurrentHashMap<>();
+        }
+
+        private static Map<CacheKey, Boolean> newLruMap(int maxSize) {
+            return new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<CacheKey, Boolean> eldest) {
+                    return size() > maxSize;
+                }
+            };
         }
 
         @Override
         public boolean isIncluded(TableId tableId) {
-            return cache.computeIfAbsent(tableId, delegate::isIncluded);
+            final CacheKey key = new CacheKey(tableId);
+            if (included.contains(key)) {
+                return true;
+            }
+            if (excluded.get(key) != null) {
+                return false;
+            }
+            final boolean result = delegate.isIncluded(tableId);
+            if (result) {
+                included.add(new CacheKey(Interner.intern(tableId)));
+            }
+            else {
+                excluded.put(key, Boolean.TRUE);
+            }
+            return result;
         }
     }
 
@@ -147,6 +202,7 @@ public final class Tables {
     private final TablesById tablesByTableId;
     private final TableIds changes;
     private final boolean tableIdCaseInsensitive;
+    private final RelationalMetadataFactory metadataFactory;
 
     /**
      * Create an empty set of definitions.
@@ -154,7 +210,18 @@ public final class Tables {
      * @param tableIdCaseInsensitive - true if lookup is case insensitive (typical for MySQL on Windows)
      */
     public Tables(boolean tableIdCaseInsensitive) {
+        this(tableIdCaseInsensitive, DefaultRelationalMetadataFactory.INSTANCE);
+    }
+
+    /**
+     * Create an empty set of definitions whose tables are created by the given factory.
+     *
+     * @param tableIdCaseInsensitive - true if lookup is case insensitive (typical for MySQL on Windows)
+     * @param metadataFactory - the factory that creates table editors; may not be null
+     */
+    public Tables(boolean tableIdCaseInsensitive, RelationalMetadataFactory metadataFactory) {
         this.tableIdCaseInsensitive = tableIdCaseInsensitive;
+        this.metadataFactory = Objects.requireNonNull(metadataFactory, "metadataFactory");
         TableMappingStorage<Table> storage = new ConcurrentMapTableMappingStorage<>();
         storage.configure(null, tableIdCaseInsensitive, TableMappingStorage.Type.TABLES);
         this.tablesByTableId = new TablesById(storage);
@@ -165,10 +232,11 @@ public final class Tables {
      * Create an empty set of definitions with connector configuration.
      *
      * @param tableIdCaseInsensitive - true if lookup is case insensitive (typical for MySQL on Windows)
-     * @param config - connector configuration for creating storage instances
+     * @param config - connector configuration for creating storage instances and the metadata factory
      */
     public Tables(boolean tableIdCaseInsensitive, RelationalDatabaseConnectorConfig config) {
         this.tableIdCaseInsensitive = tableIdCaseInsensitive;
+        this.metadataFactory = config.getRelationalMetadataFactory();
         this.tablesByTableId = new TablesById(config.createTableStorage(tableIdCaseInsensitive));
         this.changes = new TableIds(tableIdCaseInsensitive);
     }
@@ -181,7 +249,7 @@ public final class Tables {
     }
 
     protected Tables(Tables other, boolean tableIdCaseInsensitive) {
-        this(tableIdCaseInsensitive);
+        this(tableIdCaseInsensitive, other.metadataFactory);
         this.tablesByTableId.putAll(other.tablesByTableId);
     }
 
@@ -236,12 +304,29 @@ public final class Tables {
      */
     public Table overwriteTable(TableId tableId, List<Column> columnDefs, List<String> primaryKeyColumnNames,
                                 String defaultCharsetName, List<Attribute> attributes) {
+        return overwriteTable(tableId, columnDefs, primaryKeyColumnNames, defaultCharsetName, null, attributes);
+    }
+
+    /**
+     * Add or update the definition for the identified table.
+     *
+     * @param tableId the identifier for the table
+     * @param columnDefs the list of column definitions; may not be null or empty
+     * @param primaryKeyColumnNames the list of the column names that make up the primary key; may be null or empty
+     * @param defaultCharsetName the name of the character set that should be used by default
+     * @param comment the table comment; may be null
+     * @param attributes the list of attribute definitions; may not be null or empty
+     * @return the previous table definition, or null if there was no prior table definition
+     */
+    public Table overwriteTable(TableId tableId, List<Column> columnDefs, List<String> primaryKeyColumnNames,
+                                String defaultCharsetName, String comment, List<Attribute> attributes) {
         return lock.write(() -> {
-            Table updated = Table.editor()
+            Table updated = metadataFactory.tableEditor()
                     .tableId(tableId)
                     .addColumns(columnDefs)
                     .setPrimaryKeyNames(primaryKeyColumnNames)
                     .setDefaultCharsetName(defaultCharsetName)
+                    .setComment(comment)
                     .addAttributes(attributes)
                     .create();
 
@@ -263,7 +348,8 @@ public final class Tables {
      */
     public Table overwriteTable(Table table) {
         return lock.write(() -> {
-            TableImpl updated = Interner.intern(new TableImpl(table));
+            // keep a connector's subclass intact; only copy foreign Table implementations
+            Table updated = Interner.intern(table instanceof TableImpl ? table : new TableImpl(table));
             try {
                 return tablesByTableId.put(updated.id(), updated);
             }
@@ -309,8 +395,7 @@ public final class Tables {
                 return null;
             }
             tablesByTableId.remove(existing.id());
-            TableImpl updated = Interner.intern(new TableImpl(newTableId, existing.columns(),
-                    existing.primaryKeyColumnNames(), existing.defaultCharsetName(), existing.comment(), existing.attributes()));
+            Table updated = existing.edit().tableId(newTableId).create();
             try {
                 return tablesByTableId.put(updated.id(), updated);
             }
@@ -334,8 +419,7 @@ public final class Tables {
             Table existing = tablesByTableId.get(tableId);
             Table updated = changer.apply(existing);
             if (updated != existing) {
-                tablesByTableId.put(tableId, Interner.intern(new TableImpl(tableId, updated.columns(),
-                        updated.primaryKeyColumnNames(), updated.defaultCharsetName(), updated.comment(), updated.attributes())));
+                tablesByTableId.put(tableId, Interner.intern(updated));
             }
             changes.add(tableId);
             return existing;
@@ -411,7 +495,7 @@ public final class Tables {
      */
     public TableEditor editOrCreateTable(TableId tableId) {
         Table table = forTable(tableId);
-        return table == null ? Table.editor().tableId(tableId) : table.edit();
+        return table == null ? metadataFactory.tableEditor().tableId(tableId) : table.edit();
     }
 
     @Override
@@ -436,7 +520,7 @@ public final class Tables {
             return this;
         }
         return lock.read(() -> {
-            Tables result = new Tables(tableIdCaseInsensitive);
+            Tables result = new Tables(tableIdCaseInsensitive, metadataFactory);
             tablesByTableId.forEach((tableId, table) -> {
                 if (filter.isIncluded(tableId)) {
                     result.overwriteTable(table);

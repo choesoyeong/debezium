@@ -50,6 +50,8 @@ import io.debezium.pipeline.txmetadata.TransactionInfo;
 import io.debezium.pipeline.txmetadata.TransactionMonitor;
 import io.debezium.processors.PostProcessorRegistry;
 import io.debezium.processors.spi.PostProcessor;
+import io.debezium.relational.RelationalDatabaseConnectorConfig;
+import io.debezium.relational.RelationalMetadataFactory;
 import io.debezium.relational.history.ConnectTableChangeSerializer;
 import io.debezium.relational.history.HistoryRecord.Fields;
 import io.debezium.schema.DataCollectionFilters.DataCollectionFilter;
@@ -146,6 +148,17 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
                 schemaNameAdjuster, null, debeziumHeaderProducer);
     }
 
+    /**
+     * The schema change topic serializer comes from the connector's {@link RelationalMetadataFactory} so that
+     * connector-specific column and table metadata reaches the topic; non-relational connectors use the default.
+     */
+    private static ConnectTableChangeSerializer createTableChangesSerializer(CommonConnectorConfig connectorConfig, SchemaNameAdjuster schemaNameAdjuster) {
+        if (connectorConfig instanceof RelationalDatabaseConnectorConfig relationalConfig) {
+            return relationalConfig.getRelationalMetadataFactory().connectTableChangesSerializer(schemaNameAdjuster);
+        }
+        return new ConnectTableChangeSerializer(schemaNameAdjuster);
+    }
+
     public EventDispatcher(CommonConnectorConfig connectorConfig, TopicNamingStrategy<T> topicNamingStrategy,
                            DatabaseSchema<T> schema, ChangeEventQueue<DataChangeEvent> queue, DataCollectionFilter<T> filter,
                            ChangeEventCreator changeEventCreator, InconsistentSchemaHandler<P, T> inconsistentSchemaHandler,
@@ -153,7 +166,7 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
                            SignalProcessor<P, ?> signalProcessor,
                            DebeziumHeaderProducer debeziumHeaderProducer) {
         this.debeziumHeaderProducer = debeziumHeaderProducer;
-        this.tableChangesSerializer = new ConnectTableChangeSerializer(schemaNameAdjuster);
+        this.tableChangesSerializer = createTableChangesSerializer(connectorConfig, schemaNameAdjuster);
         this.connectorConfig = connectorConfig;
         this.topicNamingStrategy = topicNamingStrategy;
         this.schema = schema;
@@ -191,7 +204,7 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
                            ChangeEventCreator changeEventCreator, InconsistentSchemaHandler<P, T> inconsistentSchemaHandler, ScheduledHeartbeat heartbeat,
                            SchemaNameAdjuster schemaNameAdjuster, TransactionMonitor transactionMonitor,
                            SignalProcessor<P, ?> signalProcessor, DebeziumHeaderProducer debeziumHeaderProducer) {
-        this.tableChangesSerializer = new ConnectTableChangeSerializer(schemaNameAdjuster);
+        this.tableChangesSerializer = createTableChangesSerializer(connectorConfig, schemaNameAdjuster);
         this.connectorConfig = connectorConfig;
         this.topicNamingStrategy = topicNamingStrategy;
         this.schema = schema;
@@ -483,6 +496,23 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
         queue.enqueue(new DataChangeEvent(record));
     }
 
+    /**
+     * Executes any pending signals whose actions requested
+     * {@link io.debezium.pipeline.signal.actions.SignalAction#isSynchronous() synchronous} invocation.
+     * <p>
+     * A streaming source calls this from its own thread at points where it is safe for a signal action
+     * to inspect or mutate the source's state, for example between batches of events. Signals that
+     * arrived since the previous call are executed in order before this method returns.
+     * <p>
+     * This is distinct from the source-channel read performed while dispatching a data change event,
+     * which only reads the signal table and queues any synchronous signal for this method to execute.
+     */
+    public void processSynchronousSignals() throws InterruptedException {
+        if (signalProcessor != null) {
+            signalProcessor.processSynchronousSignals();
+        }
+    }
+
     public void dispatchServerHeartbeatEvent(P partition, OffsetContext offset) throws InterruptedException {
         if (incrementalSnapshotChangeEventSource != null) {
             incrementalSnapshotChangeEventSource.processHeartbeat(partition, offset);
@@ -744,6 +774,10 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
         this.eventListener = eventListener;
     }
 
+    protected DataChangeEventListener<P> getEventListener() {
+        return eventListener;
+    }
+
     /**
      * Enable support for incremental snapshotting.
      */
@@ -779,6 +813,9 @@ public class EventDispatcher<P extends Partition, T extends DataCollectionId> im
     public void close() {
         if (heartbeatsEnabled()) {
             heartbeat.close();
+        }
+        if (incrementalSnapshotChangeEventSource != null) {
+            incrementalSnapshotChangeEventSource.close();
         }
     }
 

@@ -38,7 +38,7 @@ public final class MongoDbConnections {
      * Creates {@link MongoDbConnection.ErrorHandler} that
      * <ul>
      *     <li>Logs the error</li>
-     *     <li>Notifies dispatcher in case of of authorisation error</li>
+     *     <li>Notifies dispatcher in case of authorisation error</li>
      *     <li>Rethrows the error as {@link DebeziumException}</li>
      * </ul>
      *
@@ -87,6 +87,16 @@ public final class MongoDbConnections {
                                            EventDispatcher<MongoDbPartition, CollectionId> dispatcher,
                                            MongoDbPartition partition) {
         return new MongoDbConnection(configuration, eventSourcingErrorHandler(dispatcher, partition));
+    }
+
+    /**
+     * Creates an operation wrapper that borrows the task-owned connection context.
+     * Closing the wrapper does not close the shared authentication resources.
+     */
+    public static MongoDbConnection create(MongoDbConnectionContext connectionContext,
+                                           EventDispatcher<MongoDbPartition, CollectionId> dispatcher,
+                                           MongoDbPartition partition) {
+        return new MongoDbConnection(connectionContext, eventSourcingErrorHandler(dispatcher, partition));
     }
 
     private MongoDbConnections() {

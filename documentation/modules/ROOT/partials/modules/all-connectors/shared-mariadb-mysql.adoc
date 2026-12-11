@@ -1,13 +1,15 @@
 = {prodname} connector for {connector-name}
 
-tag::mariadb-mysql-intro[]
+tag::mariadb-mysql-intro-abstract[]
 {connector-name} has a binary log (binlog) that records all operations in the order in which they are committed to the database.
 This includes changes to table schemas as well as changes to the data in tables.
 {connector-name} uses the binlog for replication and recovery.
 
 The {prodname} {connector-name} connector reads the binlog, produces change events for row-level `INSERT`, `UPDATE`, and `DELETE` operations, and emits the change events to Kafka topics.
 Client applications read those Kafka topics.
+end::mariadb-mysql-intro-abstract[]
 
+tag::mariadb-mysql-overview[]
 Because {connector-name} is typically set up to purge binlogs after a specified period of time, the {connector-name} connector performs an initial _consistent snapshot_ of each of your databases.
 The {connector-name} connector reads the binlog from the point at which the snapshot was made.
 
@@ -21,6 +23,7 @@ endif::product[]
 ifdef::product[]
 Information and procedures for using a {prodname} {connector-name} connector are organized as follows:
 
+* xref:overview-of-debezium-{context}-connector[]
 * xref:how-debezium-{context}-connectors-work[]
 * xref:descriptions-of-debezium-{context}-connector-data-change-events[]
 * xref:how-debezium-{context}-connectors-map-data-types[]
@@ -31,7 +34,7 @@ Information and procedures for using a {prodname} {connector-name} connector are
 * xref:{context}-when-things-go-wrong[]
 
 endif::product[]
-end::mariadb-mysql-intro[]
+end::mariadb-mysql-overview[]
 
 
 
@@ -117,6 +120,14 @@ The connector rebuilds the table structures that existed at this point in time b
 This database schema history topic is for internal connector use only.
 Optionally, the connector can also xref:{context}-schema-change-topic[emit schema change events to a different topic that is intended for consumer applications].
 
+[NOTE]
+====
+When the source server runs with `binlog_row_metadata=FULL` (available on MySQL 8.0 and later and on MariaDB 10.5 and later), the server writes the full column metadata (column names, types, character sets, `ENUM`/`SET` values, and the primary key) into the binlog.
+In this configuration, you can set `binlog.metadata.based.schema` to `true` to have the connector reconstruct the table schema directly from the binlog instead of creating and using a schema history topic.
+This is an opt-in mode; the connector fails fast at startup if `binlog_row_metadata` is not set to `FULL`.
+For the trade-offs between the two modes, see xref:{context}-comparing-schema-history-and-binlog-metadata-modes[the comparison below].
+====
+
 When the {connector-name} connector captures changes in a table to which a schema change tool such as `gh-ost` or `pt-online-schema-change` is applied, there are helper tables created during the migration process.
 You must configure the connector to capture changes that occur in these helper tables.
 If consumers do not need the records the connector generates for helper tables, configure a {link-prefix}:{link-filtering}#message-filtering[single message transform (SMT)] to remove these records from the messages that the connector emits.
@@ -124,8 +135,75 @@ If consumers do not need the records the connector generates for helper tables, 
 .Additional resources
 
 * xref:{context}-topic-names[Default names for topics] that receive {prodname} event records.
-
 end::schema-history[]
+
+
+
+
+=== Comparing schema history and binlog metadata modes
+
+tag::compare-schema-history-binlog-metadata[]
+Understanding the differences, advantages, and limitations of the schema history mode and the binlog metadata mode helps you choose the appropriate mode for capturing changes in your environment.
+
+For schema attributes that are available from both sources, the two modes produce the same row values and keys.
+However, the modes differ in where the connector obtains the table schema, which schema attributes are available, and how the connector can recover or start from an earlier binlog position.
+The following list highlights some of the advantages and limitations that you might experience when you use each of the modes.
+
+Advantages of the schema history mode::
+* The mode works without requiring the source server to support or enable `binlog_row_metadata=FULL`.
+* The DDL statements in the schema history preserve schema attributes that are not present in binlog row metadata, including integer display widths, column default values, and column comments.
+* Before the connector resumes streaming, it reconstructs the complete table structures that existed at the starting binlog position.
+As a result, a schema change event that occurs before the next row event for a table can include the corresponding `tableChanges` structure.
+
+Limitations of the schema history mode::
+* The connector requires a schema history topic and the corresponding `schema.history.internal.*` configuration, and it must recover the history before it resumes streaming.
+* The history must contain the DDL statements that are required to reconstruct the schema at the connector's starting binlog position.
+If a connector offset is manually seeded or rewound to a position that predates the available history, the connector cannot safely decode rows across intervening schema changes.
+The xref:{context}-connector-snapshot-mode-options[`recovery` snapshot mode] rebuilds the history from the current table structures and cannot restore the schema that existed at an earlier binlog position.
+* A schema change that is not written to the binlog, for example, an `ALTER TABLE` statement that runs with `sql_log_bin=OFF`, is not added to the schema history and can leave the connector's in-memory schema out of date.
+
+Advantages of the binlog metadata mode::
+* The connector requires no schema history topic and no `schema.history.internal.*` settings; there is no history storage to provision, monitor, or recover.
+* The connector restarts without a history recovery phase.
+* Schema changes that are never written to the binlog, for example, an `ALTER TABLE` statement that runs with `sql_log_bin=OFF`, heal themselves as soon as the connector reads the next change for the table.
+* The connector offset can be seeded or rewound across past DDL statements to a position that the binlog still retains, provided that the events contain full metadata and meet the key requirements below.
+The connector reconstructs the schema that was in effect at that position.
+
+Limitations of the binlog metadata mode::
+The binlog metadata mode has the following limitations:
+
+* The source server must support `binlog_row_metadata` and run with `binlog_row_metadata=FULL`.
+The connector fails at startup if full row metadata is not enabled.
+* Each captured table must have a primary key reported in `TABLE_MAP` metadata or an explicit xref:{context}-property-message-key-columns[`message.key.columns`] mapping that selects existing columns in that table.
+A `UNIQUE` index whose columns are all `NOT NULL` can satisfy this requirement if the server reports it as the primary key.
+A nullable `UNIQUE` index alone does not satisfy the requirement.
+The connector validates captured tables before emitting snapshot data and whenever it rebuilds a streaming table schema from `TABLE_MAP` metadata, including after a restart or when replaying older events.
+If a table has no usable key, the connector stops with an error that identifies the table and suggests adding a primary key, configuring `message.key.columns`, or disabling this mode.
+The first `TABLE_MAP` after a snapshot or DDL statement must also select the same key columns as the snapshot or DDL schema.
+If different unique index candidates cause the selected keys to differ, add an explicit primary key or configure `message.key.columns`.
+* Integer display width is not available, so `TINYINT(1)` cannot be distinguished from `TINYINT`.
+The default mapping (`INT8`) is identical in both modes, but the optional `TinyIntOneToBooleanConverter` relies on the column length.
+To use the converter in binlog metadata mode, set its `length.checker` option to `false` and configure an explicit selector for the columns to convert.
+* Column default values are not part of the reconstructed schema, so the Kafka field schemas do not declare them.
+Row values are unaffected, because every change event carries the actual column values.
+As a consequence, a `NOT NULL` column with a `DEFAULT` value surfaces as a required field without a default: when such a column is added to a captured table, the Avro converter registers a schema that a schema registry rejects under the `BACKWARD` subject compatibility, and sink connectors that create or evolve tables do not receive the column default.
+Relaxing the subject compatibility, for example to `NONE`, avoids the rejection; adding the column as nullable avoids it as well.
+* `FLOAT(M,D)` columns (deprecated in MySQL 8.0.17) map to `FLOAT32` instead of `FLOAT64`, and nationalized character columns surface as plain `CHAR`/`VARCHAR`.
+* Source column types propagated with `column.propagate.source.type` reflect the reconstructed types, without display width or precision, and column comments are not available.
+* After a restart, a schema change event for a table whose structure has not been observed yet carries the DDL statement without the `tableChanges` structure; the table structure is restored as soon as the connector reads the next change for the table.
+
+Even with row-based logging, the server writes DDL statements such as `CREATE TABLE` and `ALTER TABLE` to the binlog as SQL statements.
+These statements can describe unique indexes, but the `FULL` metadata in subsequent `TABLE_MAP` events does not include the complete list of unique or secondary indexes.
+If the connector starts reading after the DDL, the row metadata cannot recover a nullable unique index definition for key selection.
+This mode does not persist schema history, so a unique index learned from an earlier DDL statement is also unavailable after a restart until that DDL is read again.
+The key requirement prevents snapshot and streaming events from silently switching to a different or missing message key.
+An explicit `message.key.columns` mapping is retained in the connector configuration and can supply the same key after a restart.
+Choose columns that identify rows consistently; this setting does not enforce uniqueness in the database.
+
+.Choosing a mode
+Use the schema history mode if the source server cannot provide full binlog row metadata, if captured tables cannot meet the key requirement, or if consumers depend on attributes such as integer display widths, column default values, column comments, or fully populated `tableChanges` structures in schema change events.
+Use the binlog metadata mode when the source server provides full row metadata, captured tables meet the key requirement, and those attributes are not required, especially if you want to remove schema history storage and recovery or replay retained binlog events that meet these requirements.
+end::compare-schema-history-binlog-metadata[]
 
 
 
@@ -413,46 +491,35 @@ tag::initial-snap-global[]
 You can customize the way that the connector creates snapshots by changing the value of the `snapshot.mode` property.
 If you configure a different snapshot mode, the connector completes the snapshot by using a modified version of this workflow.
 For information about the snapshot process in environments that do not permit global read locks, see the xref:{context}-initial-snapshot-workflow-with-table-level-locks[snapshot workflow for table-level locks].
+end::initial-snap-global[]
 
-.Default workflow that the {prodname} {connector-name} connector uses to perform an initial snapshot with a global read lock
-The following table shows the steps in the workflow that {prodname} follows to create a snapshot with a global read lock.
 
-[cols="1a,9a",options="header",subs="+attributes"]
-|===
-|Step |Action
+===== Default workflow that the {prodname} {connector-name} connector uses to perform an initial snapshot with a global read lock
 
-|1
-a|Establish a connection to the database.
+tag::initial-snap-global-workflow[]
+The following list shows the steps in the workflow that {prodname} follows to create a snapshot with a global read lock.
 
-|2
-|Determine the tables to be captured.
+. Establish a connection to the database.
+. Determine the tables to be captured.
 By default, the connector captures the data for all non-system tables.
 After the snapshot completes, the connector continues to stream data for the specified tables.
 If you want the connector to capture data only from specific tables you can direct the connector to capture the data for only a subset of tables or table elements by setting properties such as xref:{context}-property-table-include-list[`table.include.list`] or xref:{context}-property-table-exclude-list[`table.exclude.list`].
-
-|3
-|Obtain a global read lock on the tables to be captured to block _writes_ by other database clients.
-
+. Obtain a global read lock on the tables to be captured to block _writes_ by other database clients.
++
 The snapshot itself does not prevent other clients from applying DDL that might interfere with the connector's attempt to read the binlog position and table schemas.
 The connector retains the global read lock while it reads the binlog position, and releases the lock as described in a later step.
-
-|4
 include::{snippetsdir}/frag-{context}-props-snippets.adoc[tags=snapshots-default-workflow-repeatable-read-semantics]
-
++
 [NOTE]
 ====
 The use of these isolation semantics can slow the progress of the snapshot.
 If the snapshot takes too long to complete, consider using a different isolation configuration, or skip the initial snapshot and run an xref:debezium-{context}-incremental-snapshots[incremental snapshot] instead.
 ====
-
-|5
-|Read the current binlog position.
-
-|6
-a|Capture the structure of all tables in the database, or all tables that are designated for capture.
+. Read the current binlog position.
+. Capture the structure of all tables in the database, or all tables that are designated for capture.
 The connector persists schema information in its internal database schema history topic, including all necessary `DROP...` and `CREATE...` DDL statements.
 The schema history provides information about the structure that is in effect when a change event occurs.
-
++
 [NOTE]
 ====
 By default, the connector captures the schema of every table in the database, including tables that are not configured for capture.
@@ -460,30 +527,19 @@ If tables are not configured for capture, the initial snapshot captures only the
 
 For more information about why snapshots persist schema information for tables that you did not include in the initial snapshot, see xref:understanding-why-initial-snapshots-capture-the-schema-history-for-all-tables[Understanding why initial snapshots capture the schema for all tables].
 ====
-
-|7
-|Release the global read lock obtained in Step 3.
+. Release the global read lock obtained in Step 3.
 Other database clients can now write to the database.
-
-|8
-a|At the binlog position that the connector read in Step 5, the connector begins to scan the tables that are designated for capture.
+. At the binlog position that the connector read in Step 5, the connector begins to scan the tables that are designated for capture.
 During the scan, the connector completes the following tasks:
-
-. Confirms that the table was created before the snapshot began.
+.. Confirms that the table was created before the snapshot began.
 If the table was created after the snapshot began, the connector skips the table.
 After the snapshot is complete, and the connector transitions to streaming, it emits change events for any tables that were created after the snapshot began.
-. Produces a `read` event for each row that is captured from a table.
+.. Produces a `read` event for each row that is captured from a table.
 All `read` events contain the same binlog position, which is the position that was obtained in step 5.
-. Emits each `read` event to the Kafka topic for the source table.
-. Releases data table locks, if applicable.
-
-|9
-|Commit the transaction.
-
-|10
-|Record the successful completion of the snapshot in the connector offsets.
-
-|===
+.. Emits each `read` event to the Kafka topic for the source table.
+.. Releases data table locks, if applicable.
+. Commit the transaction.
+. Record the successful completion of the snapshot in the connector offsets.
 
 The resulting initial snapshot captures the current state of each row in the captured tables.
 From this baseline state, the connector captures subsequent changes as they occur.
@@ -498,7 +554,7 @@ After the connector restarts, if the logs have been pruned, the connector's posi
 The connector then fails, and returns an error that indicates that a new snapshot is required.
 To configure the connector to automatically initiate a snapshot in this situation, set the value of the xref:{context}-property-snapshot-mode[`snapshot.mode`] property to `when_needed`.
 For more tips on troubleshooting the {prodname} {connector-name} connector, see xref:{context}-when-things-go-wrong[behavior when things go wrong].
-end::initial-snap-global[]
+end::initial-snap-global-workflow[]
 
 
 
@@ -509,37 +565,26 @@ tag::initial-snap-table-lock[]
 In some database environments, administrators do not permit global read locks.
 If the {prodname} {connector-name} connector detects that global read locks are not permitted, the connector uses table-level locks when it performs snapshots.
 For the connector to perform a snapshot that uses table-level locks, the database account that the {prodname} connector uses to connect to {connector-name} must have `LOCK TABLES` privileges.
+end::initial-snap-table-lock[]
 
-.Default workflow that the {prodname} {connector-name} connector uses to perform an initial snapshot with table-level locks
-The following table shows the steps in the workflow that {prodname} follows to create a snapshot with table-level read locks.
+
+===== Default workflow that the {prodname} {connector-name} connector uses to perform an initial snapshot with table-level locks
+
+tag::initial-snap-table-lock-workflow[]
+The following list shows the steps in the workflow that {prodname} follows to create a snapshot with table-level read locks.
 For information about the snapshot process in environments that do not permit global read locks, see the xref:{context}-initial-snapshot-workflow-with-global-read-lock[snapshot workflow for global read locks].
 
-[cols="1,9",options="header",subs="+attributes"]
-|===
-|Step |Action
-
-|1
-|Establish a connection to the database.
-
-|2
-|Determine the tables to be captured.
+. Establish a connection to the database.
+. Determine the tables to be captured.
 By default, the connector captures all non-system tables.
 To have the connector capture a subset of tables or table elements, you can set a number of `include` and `exclude` properties to filter the data, for example, xref:{context}-property-table-include-list[`table.include.list`] or xref:{context}-property-table-exclude-list[`table.exclude.list`].
-
-|3
-|Obtain table-level locks.
-
-|4
+. Obtain table-level locks.
 include::{snippetsdir}/frag-{context}-props-snippets.adoc[tags=snapshots-default-workflow-repeatable-read-semantics]
-
-|5
-a|Read the current binlog position.
-
-|6
-a|Read the schema of the databases and tables for which the connector is configured to capture changes.
+. Read the current binlog position.
+. Read the schema of the databases and tables for which the connector is configured to capture changes.
 The connector persists schema information in its internal database schema history topic, including all necessary `DROP...` and `CREATE...` DDL statements.
 The schema history provides information about the structure that is in effect when a change event occurs.
-
++
 [NOTE]
 ====
 By default, the connector captures the schema of every table in the database, including tables that are not configured for capture.
@@ -547,90 +592,77 @@ If tables are not configured for capture, the initial snapshot captures only the
 
 For more information about why snapshots persist schema information for tables that you did not include in the initial snapshot, see xref:understanding-why-initial-snapshots-capture-the-schema-history-for-all-tables[Understanding why initial snapshots capture the schema for all tables].
 ====
-
-|7
-a|At the binlog position that the connector read in Step 5, the connector begins to scan the tables that are designated for capture.
+. At the binlog position that the connector read in Step 5, the connector begins to scan the tables that are designated for capture.
 During the scan, the connector completes the following tasks:
-
-. Confirms that the table was created before the snapshot began.
+.. Confirms that the table was created before the snapshot began.
 If the table was created after the snapshot began, the connector skips the table.
 After the snapshot is complete, and the connector transitions to streaming, it emits change events for any tables that were created after the snapshot began.
-. Produces a `read` event for each row that is captured from a table.
+.. Produces a `read` event for each row that is captured from a table.
 All `read` events contain the same binlog position, which is the position that was obtained in step 5.
-. Emits each `read` event to the Kafka topic for the source table.
-. Releases data table locks, if applicable.
-
-|8
-a|Commit the transaction.
-
-|9
-|Release the table-level locks.
+.. Emits each `read` event to the Kafka topic for the source table.
+.. Releases data table locks, if applicable.
+. Commit the transaction.
+. Release the table-level locks.
 Other database clients can now write to any previously locked tables.
+. Record the successful completion of the snapshot in the connector offsets.
+end::initial-snap-table-lock-workflow[]
 
-|10
-a|Record the successful completion of the snapshot in the connector offsets.
 
-|===
+==== Settings for `snapshot.mode` connector configuration property
 
-[id="{context}-connector-snapshot-mode-options"]
-.Settings for `snapshot.mode` connector configuration property
-[cols="30%a,70%a",options="header"]
-|===
-|Setting |Description
-
-|`always`
-|The connector performs a snapshot every time that it starts.
+tag::snapshot-mode-options[]
+`always`::
+The connector performs a snapshot every time that it starts.
 The snapshot includes the structure and data of the captured tables.
 Specify this value to populate topics with a complete representation of the data from the captured tables every time that the connector starts.
 After the snapshot completes, the connector begins to stream event records for subsequent database changes.
 
-|`initial`
-|The connector performs a database snapshot as described in the xref:{context}-initial-snapshot-workflow-with-global-read-lock[default workflow for creating an initial snapshot].
+`initial`::
+The connector performs a database snapshot as described in the xref:{context}-initial-snapshot-workflow-with-global-read-lock[default workflow for creating an initial snapshot].
 After the snapshot completes, the connector begins to stream event records for subsequent database changes.
 
-|`initial_only`
-|The connector performs a database snapshot.
+`initial_only`::
+The connector performs a database snapshot.
 After the snapshot completes, the connector stops, and does not stream event records for subsequent database changes.
 
-|`schema_only`
-|Deprecated, see `no_data`.
+`schema_only`::
+Deprecated, see `no_data`.
 
-|`no_data`
-|The connector captures the structure of all relevant tables, performing all the steps described in the xref:{context}-initial-snapshot-workflow-with-global-read-lock[default workflow for creating an initial snapshot], except that it does not create `READ` events to represent the data set at the point of the connector's start-up (Step 7.2).
+`no_data`::
+The connector captures the structure of all relevant tables, performing all the steps described in the xref:{context}-initial-snapshot-workflow-with-global-read-lock[default workflow for creating an initial snapshot], except that it does not create `READ` events to represent the data set at the point of the connector's start-up (Step 8, substep b).
 
-|`schema_only_recovery`
-|Deprecated, see `recovery`.
+`schema_only_recovery`::
+Deprecated, see `recovery`.
 
-|`recovery`
-|Set this option to restore a database schema history topic that is lost or corrupted.
+`recovery`::
+Set this option to restore a database schema history topic that is lost or corrupted.
 After a restart, the connector runs a snapshot that rebuilds the topic from the source tables.
 You can also set the property to periodically prune a database schema history topic that experiences unexpected growth.
-
++
 WARNING: Do not use this mode to perform a snapshot if schema changes were committed to the database after the last connector shutdown.
 
-|`when_needed`
-|After the connector starts, it performs a snapshot only if it detects one of the following circumstances:
-
+`when_needed`::
+After the connector starts, it performs a snapshot only if it detects one of the following circumstances:
++
 * It cannot detect any topic offsets.
 * A previously recorded offset specifies a log position that is not available on the server.
 
 ifdef::community[]
-|`configuration_based`
-|Set the snapshot mode to `configuration_based` to control snapshot behavior through the set of connector properties that have the prefix 'snapshot.mode.configuration.based'.
+`configuration_based`::
+Set the snapshot mode to `configuration_based` to control snapshot behavior through the set of connector properties that have the prefix 'snapshot.mode.configuration.based'.
 endif::community[]
 
 ifdef::community[]
-|`custom`
-|The `custom` snapshot mode lets you inject your own implementation of the `io.debezium.spi.snapshot.Snapshotter` interface.
+`custom`::
+The `custom` snapshot mode lets you inject your own implementation of the `io.debezium.spi.snapshot.Snapshotter` interface.
 Set the `snapshot.mode.custom.name` configuration property to the name provided by the `name()` method of your implementation.
 The name is specified on the classpath of your Kafka Connect cluster.
 If you use the `DebeziumEngine`, the name is included in the connector JAR file.
 For more information, see xref:connector-custom-snapshot[custom snapshotter SPI].
 endif::community[]
 
-|===
 For more information, see xref:{context}-property-snapshot-mode[`snapshot.mode`] in the table of connector configuration properties.
-end::initial-snap-table-lock[]
+end::snapshot-mode-options[]
 
 
 
@@ -809,7 +841,12 @@ end::adhoc-ro-incremental[]
 tag::set-binlog-position-intro[]
 In certain situations it can be useful to precisely control the point in the binlog from which the connector begins to capture database changes.
 You can send a {prodname} `set-binlog-position` signal at run time to dynamically specify where the {connector-name} connector begins reading from the database binlog (binary log).
+end::set-binlog-position-intro[]
 
+
+==== Considerations for resetting the binlog position
+
+tag::set-binlog-position-considerations[]
 [IMPORTANT]
 ====
 Depending on the position that you specify in the `set-binlog-position` signal, the connector either excludes events from the log, or sends duplicate events.
@@ -830,7 +867,7 @@ By resuming streaming from a specific recent point, you skip historical events t
 Partial replication:: When diverting captured data to a new Kafka topic, you want the connector to process the log from a specific point to exclude the full event history and send only a specific subset of database changes.
 By using this approach, you prevent the connector from processing obsolete, older data so that the connector captures only the relevant recent changes.
 Testing:: Test the connector with a specific subset of data, excluding the full history captured by snapshots.
-end::set-binlog-position-intro[]
+end::set-binlog-position-considerations[]
 
 
 ==== Format of a `set-binlog-position` signal
@@ -1071,6 +1108,19 @@ end::trans-meta[]
 tag::data-chg-events[]
 The {prodname} {connector-name} connector generates a data change event for each row-level `INSERT`, `UPDATE`, and `DELETE` operation. Each event contains a key and a value. The structure of the key and the value depends on the table that was changed.
 
+ifdef::product[]
+More details are in the following topics:
+
+* xref:about-keys-in-debezium-{context}-change-events[]
+* xref:about-values-in-debezium-{context}-change-events[]
+endif::product[]
+end::data-chg-events[]
+
+
+
+=== Change event structure
+
+tag::change-event-structure[]
 {prodname} and Kafka Connect are designed around _continuous streams of event messages_.
 However, the structure of these events may change over time, which can be difficult for consumers to handle.
 To address this, each event contains the schema for its content or, if you are using a schema registry, a schema ID that a consumer can use to obtain the schema from the registry.
@@ -1124,7 +1174,13 @@ Typically, the event value schema contains nested schemas.
 `payload`::
 The second `payload` field is part of the event value.
 The payload structure reflects the structure of the preceding event value `schema`, and it contains the actual data for the row that was changed.
+end::change-event-structure[]
 
+
+
+=== Schema name requirements
+
+tag::change-event-schema-names[]
 By default, the connector streams change event records to topics with names that are the same as the event's originating table.
 For more information, see xref:{context}-topic-names[topic names].
 
@@ -1134,14 +1190,7 @@ The {connector-name} connector ensures that all Kafka Connect schema names adher
 
 This can lead to unexpected conflicts if the logical server name, a database name, or a table name contains invalid characters, and the only characters that distinguish names from one another are invalid and thus replaced with underscores.
 ====
-
-ifdef::product[]
-More details are in the following topics:
-
-* xref:about-keys-in-debezium-{context}-change-events[]
-* xref:about-values-in-debezium-{context}-change-events[]
-endif::product[]
-end::data-chg-events[]
+end::change-event-schema-names[]
 
 
 
@@ -1227,10 +1276,16 @@ end::event-keys[]
 === Change event values
 
 tag::event-values[]
-A change event value contains the full row state before and after an operation,
-along with source metadata and operation type, structured as a Kafka Connect `Envelope`.
+A change event value contains the full row state before and after an operation, along with source metadata and operation type, structured as a Kafka Connect `Envelope`.
+end::event-values[]
 
-The value in a change event is a bit more complicated than the key. Like the key, the value has a `schema` section and a `payload` section. The `schema` section contains the schema that describes the `Envelope` structure of the `payload` section, including its nested fields. Change events for operations that create, update or delete data all have a value payload with an envelope structure.
+
+==== Schema and payload of a change event value
+
+tag::event-value-schema-and-payload[]
+Similar to a change event key, a change event value has a `schema` section and a `payload` section.
+The `schema` section contains the schema that describes the `Envelope` structure of the `payload` section, including its nested fields.
+Change events for operations that create, update or delete data all have a value payload with an envelope structure.
 
 Consider the same sample table that was used to show an example of a change event key:
 
@@ -1252,7 +1307,7 @@ The value portion of a change event for a change to this table is described for:
 * <<{context}-delete-events,_delete_ events>>
 * <<{context}-tombstone-events,Tombstone events>>
 * <<{context}-truncate-events,_truncate_ events>>
-end::event-values[]
+end::event-value-schema-and-payload[]
 
 
 
@@ -1887,19 +1942,9 @@ end::truncate-events[]
 == Data type mappings
 
 tag::data-type-mappings[]
-
-The {prodname} {connector-name} connector represents changes to rows with events that are structured like the table in which the row exists. The event contains a field for each column value.
+The {prodname} {connector-name} connector represents changes to rows with events that are structured like the table in which the row exists.
+The event contains a field for each column value.
 The {connector-name} data type of that column dictates how {prodname} represents the value in the event.
-
-Columns that store strings are defined in {connector-name} with a character set and collation.
-The {connector-name} connector uses the column's character set when reading the binary representation of the column values in the binlog events.
-
-The connector can map {connector-name} data types to both _literal_ and _semantic_ types.
-
-* *Literal type*: how the value is represented using Kafka Connect schema types.
-* *Semantic type*: how the Kafka Connect schema captures the meaning of the field (schema name).
-
-If the default data type conversions do not meet your needs, you can {link-prefix}:{link-custom-converters}#custom-converters[create a custom converter] for the connector.
 
 ifdef::product[]
 Details are in the following sections:
@@ -1911,8 +1956,24 @@ Details are in the following sections:
 * xref:{context}-spatial-types[]
 * xref:{context}-vector-types[]
 endif::product[]
-
 end::data-type-mappings[]
+
+
+=== Data types in change events
+
+tag::data-type-mapping-concepts[]
+The connector maps each {connector-name} data type to a type for the corresponding field in the change event.
+
+Columns that store strings are defined in {connector-name} with a character set and collation.
+The {connector-name} connector uses the column's character set when reading the binary representation of the column values in the binlog events.
+
+The connector can map {connector-name} data types to both _literal_ and _semantic_ types.
+
+* *Literal type*: how the value is represented using Kafka Connect schema types.
+* *Semantic type*: how the Kafka Connect schema captures the meaning of the field (schema name).
+
+If the default data type conversions do not meet your needs, you can {link-prefix}:{link-custom-converters}#custom-converters[create a custom converter] for the connector.
+end::data-type-mapping-concepts[]
 
 === Basic types
 
@@ -1964,8 +2025,11 @@ a|_n/a_
 a|_n/a_
 
 |`REAL[(M,D)]`
-|`FLOAT32`
-a|_n/a_
+|`FLOAT32` or `FLOAT64`
+a|The mapping is controlled by the xref:{context}-property-real-handling-mode[`real.handling.mode`] connector configuration property.
+
+By default, `REAL` is a synonym for `DOUBLE`, and the connector maps it to `FLOAT64`.
+Set `real.handling.mode` to `float` to map `REAL` to `FLOAT32`, for example, when the server uses the `REAL_AS_FLOAT` SQL mode.
 
 |`FLOAT[(P)]`
 |`FLOAT32` or `FLOAT64`
@@ -2058,12 +2122,14 @@ Contains the string representation of a `JSON` document, array, or scalar.
 a|`io.debezium.data.Enum`
 
 The `allowed` schema parameter contains the comma-separated list of allowed values.
+Repeated quotation marks that escape a quote in a SQL option are represented as one literal quotation mark in the `allowed` parameter and event values.
 
 |`SET`
 |`STRING`
 a|`io.debezium.data.EnumSet`
 
 The `allowed` schema parameter contains the comma-separated list of allowed values.
+Repeated quotation marks that escape a quote in a SQL option are represented as one literal quotation mark in the `allowed` parameter and event values.
 
 |`YEAR[(4)]`
 |`INT32`
@@ -2285,22 +2351,26 @@ The {prodname} JDBC sink connector can consume these structured temporal schemas
 
 |`DATE`
 |`STRUCT`
-a|`io.debezium.time.StructuredDate` +
+a|`io.debezium.time.StructuredDate`
+
 Contains `year`, `month`, and `day` fields.
 
 |`TIME[(M)]`
 |`STRUCT`
-a|`io.debezium.time.StructuredDuration` +
+a|`io.debezium.time.StructuredDuration`
+
 Contains signed `years`, `months`, `days`, `hours`, `minutes`, `seconds`, `nanos`, and optional `precision` fields.
 
 |`DATETIME[(M)]`
 |`STRUCT`
-a|`io.debezium.time.StructuredTimestamp` +
+a|`io.debezium.time.StructuredTimestamp`
+
 Contains `year`, `month`, `day`, `hour`, `minute`, `second`, `nanos`, and optional `precision` fields.
 
 |`TIMESTAMP[(M)]`
 |`STRUCT`
-a|`io.debezium.time.StructuredZonedTimestamp` +
+a|`io.debezium.time.StructuredZonedTimestamp`
+
 Contains calendar and clock component fields, `offsetSeconds`, optional `zoneId`, and optional `precision`.
 
 |===
@@ -2445,8 +2515,6 @@ end::spatial-data-types[]
 
 
 tag::vector-data-types[]
-=== Vector types
-
 Currently, the {prodname} {connector-name} connector supports the following vector data types.
 
 .Description of vector type mappings
@@ -2521,6 +2589,8 @@ jdbc-sink.treat.real.as.double=true
 ----
 
 In the preceding example, the `selector.*` and `treat.real.as.double` configuration properties are optional.
+
+If `selector.real` matches a column, the `treat.real.as.double` converter setting determines the emitted schema for that column and takes precedence over the connector-level `real.handling.mode` setting.
 
 The `selector.*` properties specify comma-separated lists of regular expressions that specify which tables and columns that the converter applies to.
 By default, the converter applies the following rules apply to all Boolean, real, and string-based column data types, across all tables:
@@ -2843,6 +2913,11 @@ endif::MARIADB[]
 
 |`binlog_row_image`
 |The `binlog_row_image` must be set to `FULL` or `full`.
+
+|`binlog_row_metadata`
+|Optional.
+Required to be set to `FULL` only when you enable the `binlog.metadata.based.schema` option, so that the connector can reconstruct the table schema directly from `TABLE_MAP` events in the binlog.
+For all other configurations, this variable can retain its default value.
 
 |`binlog_expire_logs_seconds`
 |The `binlog_expire_logs_seconds` corresponds to deprecated system variable `expire_logs_days`.
@@ -3294,4 +3369,3 @@ If the snapshot is disabled, the connector fails with an error.
 
 See xref:{context}-snapshots[snapshots] for details about how {connector-name} connectors perform initial snapshots.
 end::wrong-things[]
-

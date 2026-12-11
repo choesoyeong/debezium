@@ -5,14 +5,22 @@
  */
 package io.debezium.connector.jdbc.integration;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
+import org.apache.kafka.connect.sink.SinkRecord;
 import org.apache.kafka.connect.sink.SinkTask;
 import org.assertj.db.api.TableAssert;
 import org.assertj.db.type.ValueType;
@@ -21,14 +29,20 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ArgumentsSource;
 
 import io.debezium.DebeziumException;
+import io.debezium.config.ConfigurationNames;
 import io.debezium.connector.jdbc.JdbcKafkaSinkRecord;
+import io.debezium.connector.jdbc.JdbcSinkConnector;
 import io.debezium.connector.jdbc.JdbcSinkConnectorConfig;
 import io.debezium.connector.jdbc.JdbcSinkConnectorConfig.SchemaEvolutionMode;
+import io.debezium.connector.jdbc.JdbcSinkConnectorTask;
+import io.debezium.connector.jdbc.JdbcSinkTaskTestContext;
 import io.debezium.connector.jdbc.junit.TestHelper;
 import io.debezium.connector.jdbc.junit.jupiter.Sink;
 import io.debezium.connector.jdbc.junit.jupiter.SinkRecordFactoryArgumentsProvider;
 import io.debezium.connector.jdbc.junit.jupiter.SinkType;
+import io.debezium.connector.jdbc.util.DebeziumSinkRecordFactory;
 import io.debezium.connector.jdbc.util.SinkRecordFactory;
+import io.debezium.doc.FixFor;
 import io.debezium.util.Strings;
 
 /**
@@ -112,10 +126,21 @@ public abstract class AbstractJdbcSinkSchemaEvolutionTest extends AbstractJdbcSi
         assertSinkConnectorIsRunning();
     }
 
+    private void assertSchemaEvolutionException(Throwable t, JdbcSinkConnectorConfig config, String tableName) {
+        if (config.isSharedChangeEventSinkEnabled()) {
+            assertExceptionCauseMessage(t, "Table 'CollectionId\\{realm='null', namespace='" + getDatabaseSchemaName() + "', name='server1_schema_" + tableName
+                    + "'\\}' does not exist and schema evolution is disabled");
+        }
+        else {
+            assertExceptionCauseMessage(t, "Could not find table: .*");
+        }
+    }
+
     @ParameterizedTest
     @ArgumentsSource(SinkRecordFactoryArgumentsProvider.class)
     public void testCreateShouldFailIfSchemaEvolutionIsDisabled(SinkRecordFactory factory) {
         Map<String, String> defaultSinkConfig = getDefaultSinkConfig();
+        defaultSinkConfig.put(JdbcSinkConnectorConfig.SCHEMA_EVOLUTION, SchemaEvolutionMode.NONE.getValue());
         startSinkConnector(defaultSinkConfig);
         assertSinkConnectorIsRunning();
 
@@ -128,7 +153,7 @@ public abstract class AbstractJdbcSinkSchemaEvolutionTest extends AbstractJdbcSi
             stopSinkConnector();
         }
         catch (Throwable t) {
-            assertExceptionCauseMessage(t, "Could not find table: .*");
+            assertSchemaEvolutionException(t, config, tableName);
         }
     }
 
@@ -147,7 +172,7 @@ public abstract class AbstractJdbcSinkSchemaEvolutionTest extends AbstractJdbcSi
             stopSinkConnector();
         }
         catch (Throwable t) {
-            assertExceptionCauseMessage(t, "Could not find table: .*");
+            assertSchemaEvolutionException(t, config, tableName);
         }
     }
 
@@ -386,7 +411,7 @@ public abstract class AbstractJdbcSinkSchemaEvolutionTest extends AbstractJdbcSi
         getSink().assertColumnType(tableAssert, "col_string_optional", ValueType.TEXT, text);
         getSink().assertColumnType(tableAssert, "col_bytes", ValueType.BYTES, text.getBytes(StandardCharsets.UTF_8));
         getSink().assertColumnType(tableAssert, "col_bytes_optional", ValueType.BYTES, text.getBytes(StandardCharsets.UTF_8));
-        if (getSink().getType().is(SinkType.ORACLE)) {
+        if (isBooleanStoredAsNumber()) {
             getSink().assertColumnType(tableAssert, "col_bool", ValueType.NUMBER, 1);
             getSink().assertColumnType(tableAssert, "col_bool_optional", ValueType.NUMBER, 1);
         }
@@ -451,7 +476,7 @@ public abstract class AbstractJdbcSinkSchemaEvolutionTest extends AbstractJdbcSi
         getSink().assertColumnHasNullValue(tableAssert, "col_string_optional");
         getSink().assertColumnType(tableAssert, "col_bytes", ValueType.BYTES, text.getBytes(StandardCharsets.UTF_8));
         getSink().assertColumnHasNullValue(tableAssert, "col_bytes_optional");
-        if (getSink().getType().is(SinkType.ORACLE)) {
+        if (isBooleanStoredAsNumber()) {
             getSink().assertColumnType(tableAssert, "col_bool", ValueType.NUMBER, 1);
             getSink().assertColumnHasNullValue(tableAssert, "col_bool_optional");
         }
@@ -538,13 +563,129 @@ public abstract class AbstractJdbcSinkSchemaEvolutionTest extends AbstractJdbcSi
         getSink().assertColumnType(tableAssert, "col_string_optional", ValueType.TEXT, text);
         getSink().assertColumnType(tableAssert, "col_bytes", ValueType.BYTES, "test".getBytes(StandardCharsets.UTF_8));
         getSink().assertColumnType(tableAssert, "col_bytes_optional", ValueType.BYTES, text.getBytes(StandardCharsets.UTF_8));
-        if (getSink().getType().is(SinkType.ORACLE)) {
+        if (isBooleanStoredAsNumber()) {
             getSink().assertColumnType(tableAssert, "col_bool", ValueType.NUMBER, 1);
             getSink().assertColumnType(tableAssert, "col_bool_optional", ValueType.NUMBER, 1);
         }
         else {
             getSink().assertColumnType(tableAssert, "col_bool", ValueType.BOOLEAN, true);
             getSink().assertColumnType(tableAssert, "col_bool_optional", ValueType.BOOLEAN, true);
+        }
+    }
+
+    @Test
+    @FixFor({ "debezium/dbz#2302", "debezium/dbz#3067" })
+    public void testConcurrentAlterFromTwoTasksSucceeds() throws Exception {
+        final DebeziumSinkRecordFactory factory = new DebeziumSinkRecordFactory();
+        final Map<String, String> properties = getDefaultSinkConfig();
+        properties.put(JdbcSinkConnectorConfig.SCHEMA_EVOLUTION, SchemaEvolutionMode.BASIC.getValue());
+        properties.put(JdbcSinkConnectorConfig.PRIMARY_KEY_MODE, JdbcSinkConnectorConfig.PrimaryKeyMode.RECORD_KEY.getValue());
+        properties.put(JdbcSinkConnectorConfig.INSERT_MODE, JdbcSinkConnectorConfig.InsertMode.UPSERT.getValue());
+
+        final String tableName = randomTableName();
+        final String topicName = topicName("server1", "schema", tableName);
+        final JdbcSinkConnectorConfig config = getConfig(properties);
+
+        final Schema initialSchema = SchemaBuilder.struct().field("id", Schema.INT8_SCHEMA).build();
+        final JdbcKafkaSinkRecord initialRecord = factory.createBuilder(config)
+                .topic(topicName)
+                .offset(0)
+                .keySchema(factory.basicKeySchema())
+                .sourceSchema(factory.basicSourceSchema())
+                .recordSchema(initialSchema)
+                .key("id", (byte) 1)
+                .after("id", (byte) 1)
+                .build();
+
+        startSinkConnector(properties);
+        assertSinkConnectorIsRunning();
+        consume(initialRecord);
+
+        final Schema evolvedSchema = SchemaBuilder.struct()
+                .field("id", Schema.INT8_SCHEMA)
+                .field("order_status", Schema.OPTIONAL_STRING_SCHEMA)
+                .build();
+
+        final SinkRecord record1 = factory.createBuilder(config)
+                .topic(topicName)
+                .offset(1)
+                .keySchema(factory.basicKeySchema())
+                .sourceSchema(factory.basicSourceSchema())
+                .recordSchema(evolvedSchema)
+                .key("id", (byte) 2)
+                .after("id", (byte) 2)
+                .after("order_status", "open")
+                .build()
+                .getOriginalKafkaRecord();
+
+        final SinkRecord record2 = factory.createBuilder(config)
+                .topic(topicName)
+                .offset(2)
+                .keySchema(factory.basicKeySchema())
+                .sourceSchema(factory.basicSourceSchema())
+                .recordSchema(evolvedSchema)
+                .key("id", (byte) 3)
+                .after("id", (byte) 3)
+                .after("order_status", "closed")
+                .build()
+                .getOriginalKafkaRecord();
+
+        final Map<String, String> task2Properties = new java.util.HashMap<>(properties);
+        task2Properties.put(ConfigurationNames.CONNECTOR_NAME_PROPERTY, "competingTask" + tableName);
+        final JdbcSinkConnector connector2 = new JdbcSinkConnector();
+        connector2.start(task2Properties);
+        final Map<String, String> taskConfig = connector2.taskConfigs(2).get(1);
+        final JdbcSinkConnectorTask task2 = new JdbcSinkConnectorTask();
+        task2.initialize(new JdbcSinkTaskTestContext(taskConfig));
+        task2.start(taskConfig);
+
+        final CyclicBarrier barrier = new CyclicBarrier(2);
+        final AtomicReference<Throwable> task1Error = new AtomicReference<>();
+        final AtomicReference<Throwable> task2Error = new AtomicReference<>();
+
+        final Thread thread1 = new Thread(() -> {
+            try {
+                barrier.await();
+                consume(List.of(new JdbcKafkaSinkRecord(record1, config)));
+            }
+            catch (Throwable t) {
+                task1Error.set(t);
+            }
+        }, "concurrent-alter-task1");
+
+        final Thread thread2 = new Thread(() -> {
+            try {
+                barrier.await();
+                task2.put(List.of(record2));
+                task2.preCommit(Map.of());
+            }
+            catch (Throwable t) {
+                task2Error.set(t);
+            }
+        }, "concurrent-alter-task2");
+
+        try {
+            thread1.start();
+            thread2.start();
+            thread1.join(30_000);
+            thread2.join(30_000);
+
+            // Report full stack traces, the default assertion output truncates the root cause (e.g. a deadlock).
+            assertThat(task1Error.get()).withFailMessage(() -> "task 1 failure: " + stackTraceOf(task1Error.get())).isNull();
+            assertThat(task2Error.get()).withFailMessage(() -> "task 2 failure: " + stackTraceOf(task2Error.get())).isNull();
+            assertThat(task2.getLastProcessingException())
+                    .withFailMessage(() -> "task 2 processing failure: " + stackTraceOf(task2.getLastProcessingException()))
+                    .isNull();
+
+            final String destinationTableName = destinationTableName(topicName, properties);
+            final TableAssert tableAssert = TestHelper.assertTable(assertDbConnection(), destinationTableName);
+            tableAssert.hasNumberOfRows(3);
+            getSink().assertColumnType(tableAssert, "id", ValueType.NUMBER, (byte) 1, (byte) 2, (byte) 3);
+            getSink().assertColumnType(tableAssert, "order_status", ValueType.TEXT, null, "open", "closed");
+        }
+        finally {
+            task2.stop();
+            connector2.stop();
         }
     }
 
@@ -566,6 +707,24 @@ public abstract class AbstractJdbcSinkSchemaEvolutionTest extends AbstractJdbcSi
         final JdbcSinkConnectorConfig config = new JdbcSinkConnectorConfig(properties);
         final String tableName = config.getCollectionNameFormat().replace("${topic}", topicName.replace(".", "_"));
         return getSink().formatTableName(tableName);
+    }
+
+    private boolean isBooleanStoredAsNumber() {
+        if (!getSink().getType().is(SinkType.ORACLE)) {
+            return false;
+        }
+        try {
+            return !getSink().getVersion().isSameOrAfter(23);
+        }
+        catch (SQLException e) {
+            throw new IllegalStateException("Failed to resolve the sink database version", e);
+        }
+    }
+
+    private static String stackTraceOf(Throwable throwable) {
+        final StringWriter writer = new StringWriter();
+        throwable.printStackTrace(new PrintWriter(writer));
+        return writer.toString();
     }
 
 }

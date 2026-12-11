@@ -59,6 +59,11 @@ public class MySqlAntlrDdlParserTest
     }
 
     @Override
+    protected MySqlAntlrDdlParser getParser(SimpleDdlParserListener listener, BinlogConnectorConfig.RealHandlingMode realHandlingMode) {
+        return new MySqlDdlParserWithSimpleTestListener(listener, realHandlingMode);
+    }
+
+    @Override
     protected MySqlValueConverters getValueConverters() {
         return new MySqlValueConvertersFactory().create(
                 RelationalDatabaseConnectorConfig.DecimalHandlingMode.parse(JdbcValueConverters.DecimalMode.DOUBLE.name()),
@@ -76,6 +81,21 @@ public class MySqlAntlrDdlParserTest
     @Override
     protected List<String> extractEnumAndSetOptions(List<String> enumValues) {
         return MySqlAntlrDdlParser.extractEnumAndSetOptions(enumValues);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2829")
+    void shouldParseAlterDatabaseWithDefaultCharsetWithoutDatabaseName() {
+        parser.parse("CREATE DATABASE db1 CHARACTER SET latin1;", tables);
+        parser.parse("USE db1;", tables);
+
+        parser.parse("ALTER DATABASE DEFAULT CHARACTER SET utf8mb4;", tables);
+        parser.parse("USE db1;", tables);
+        assertThat(parser.systemVariables().getVariable("character_set_database")).isEqualToIgnoringCase("utf8mb4");
+
+        parser.parse("ALTER SCHEMA DEFAULT CHARSET latin2 DEFAULT COLLATE latin2_general_ci;", tables);
+        parser.parse("USE db1;", tables);
+        assertThat(parser.systemVariables().getVariable("character_set_database")).isEqualToIgnoringCase("latin2");
     }
 
     @Test
@@ -115,6 +135,29 @@ public class MySqlAntlrDdlParserTest
 
         parser.parse("FLUSH TABLES mysql.user, other.tbl FOR EXPORT", tables);
         assertThat(parser.getParsingExceptionsFromWalker()).isEmpty();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2673")
+    public void shouldParseJsonValueWithReturningAndNoOnEmptyOrError() {
+        final String ddl = "CREATE TABLE mdp_build_task ("
+                + "id bigint unsigned NOT NULL AUTO_INCREMENT,"
+                + "response text,"
+                + "is_show_coverage tinyint(1) GENERATED ALWAYS AS "
+                + "((json_value(ifnull(response,_utf8mb4'{}'), _utf8mb4'$.is_show_coverage' returning char(512)) = _utf8mb4'true')) STORED,"
+                + "PRIMARY KEY (id)"
+                + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;";
+
+        parser.parse(ddl, tables);
+        assertThat(parser.getParsingExceptionsFromWalker()).isEmpty();
+
+        Table table = tables.forTable(null, null, "mdp_build_task");
+        assertThat(table).isNotNull();
+        assertThat(table.columns()).hasSize(3);
+
+        Column generated = table.columnWithName("is_show_coverage");
+        assertThat(generated).isNotNull();
+        assertThat(generated.typeName()).isEqualTo("TINYINT");
     }
 
     @Test
@@ -252,8 +295,17 @@ public class MySqlAntlrDdlParserTest
             this(changesListener, includeViews, includeComments, TableFilter.includeAll());
         }
 
+        MySqlDdlParserWithSimpleTestListener(DdlChanges changesListener, BinlogConnectorConfig.RealHandlingMode realHandlingMode) {
+            this(changesListener, false, false, TableFilter.includeAll(), realHandlingMode);
+        }
+
         private MySqlDdlParserWithSimpleTestListener(DdlChanges changesListener, boolean includeViews, boolean includeComments, TableFilter tableFilter) {
-            super(false, includeViews, includeComments, tableFilter, new MySqlCharsetRegistry());
+            this(changesListener, includeViews, includeComments, tableFilter, BinlogConnectorConfig.RealHandlingMode.DOUBLE);
+        }
+
+        private MySqlDdlParserWithSimpleTestListener(DdlChanges changesListener, boolean includeViews, boolean includeComments, TableFilter tableFilter,
+                                                     BinlogConnectorConfig.RealHandlingMode realHandlingMode) {
+            super(false, includeViews, includeComments, tableFilter, new MySqlCharsetRegistry(), realHandlingMode);
             this.ddlChanges = changesListener;
         }
     }
@@ -428,5 +480,47 @@ public class MySqlAntlrDdlParserTest
 
         assertThat(tables.forTable(null, null, "t2")).isNull();
         assertThat(tables.forTable("auto", null, "t3")).isNotNull();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2812")
+    public void shouldParseNonReservedKeywordsAsIndexKeyParts() {
+        parser.parse("CREATE TABLE v2x_trcl_file (id INT PRIMARY KEY, url VARCHAR(255), language_id INT)", tables);
+        parser.parse("/*app=ndb*/ CREATE INDEX idx_url ON v2x_trcl_file (url)", tables);
+        parser.parse("ALTER TABLE v2x_trcl_file ADD INDEX idx_t_url_language_id (url, language_id)", tables);
+        parser.parse("CREATE TABLE constrained (id INT, url VARCHAR(50), PRIMARY KEY (url(10) DESC))", tables);
+        assertThat(parser.getParsingExceptionsFromWalker()).isEmpty();
+
+        Table file = tables.forTable(null, null, "v2x_trcl_file");
+        assertThat(file.columnWithName("url")).isNotNull();
+        assertThat(file.columnWithName("language_id")).isNotNull();
+
+        Table constrained = tables.forTable(null, null, "constrained");
+        assertThat(constrained.primaryKeyColumnNames()).containsExactly("url");
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2997")
+    public void shouldKeepEndOfTrailingVersionCommentInStatement() {
+        final String createPartitioned = "CREATE TABLE `orders` (\n"
+                + "  `id` int NOT NULL,\n"
+                + "  PRIMARY KEY (`id`)\n"
+                + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n"
+                + "/*!50100 PARTITION BY RANGE (`id`)\n"
+                + "(PARTITION p0 VALUES LESS THAN (1000) ENGINE = InnoDB,\n"
+                + " PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */";
+        final String createWithInnerComment = "CREATE TABLE inner_comment (id INT /*!80023 INVISIBLE */, c INT)";
+        final String createWithFutureComment = "CREATE TABLE future_comment (id INT) /*!99999 COMMENT 'future' */";
+        final String ddl = createPartitioned + ";\n"
+                + createWithInnerComment + ";\n"
+                + "/*!40101 ALTER TABLE `orders` ADD COLUMN c INT */;\n"
+                + createWithFutureComment + ";";
+        final var ddlListener = new SimpleDdlParserListener();
+        getParser(ddlListener).parse(ddl, tables);
+
+        ddlListener.assertNext().createTableNamed("orders").ddlMatches(createPartitioned);
+        ddlListener.assertNext().createTableNamed("inner_comment").ddlMatches(createWithInnerComment);
+        ddlListener.assertNext().alterTableNamed("orders").ddlMatches("ALTER TABLE `orders` ADD COLUMN c INT");
+        ddlListener.assertNext().createTableNamed("future_comment").ddlMatches("CREATE TABLE future_comment (id INT)");
     }
 }

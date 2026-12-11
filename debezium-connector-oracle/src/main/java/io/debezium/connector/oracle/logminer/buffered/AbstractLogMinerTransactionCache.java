@@ -6,22 +6,92 @@
 package io.debezium.connector.oracle.logminer.buffered;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+
+import io.debezium.connector.oracle.Scn;
+import io.debezium.connector.oracle.logminer.events.LogMinerEvent;
 
 /**
  * An abstract implementation of {@link LogMinerTransactionCache}.
  *
- * @param <T> the transaction type
- *
  * @author Chris Cranford
  */
-public abstract class AbstractLogMinerTransactionCache<T extends Transaction> implements LogMinerTransactionCache<T> {
+public abstract class AbstractLogMinerTransactionCache implements LogMinerTransactionCache {
 
     private final Set<String> abandonedTransactions = new HashSet<>();
+    // Transactions with a rollback row, the only ones whose events need the undo pass at commit time
+    private final Set<String> transactionsWithRollbacks = new HashSet<>();
+    private final ProcessedTransactions processedTransactions;
+
+    // The number of the mining pass in progress, 0 when there is none; each transaction keeps its own state at the
+    // start of the pass, see discardBatch
+    private int activeBatch;
+    private int lastBatch;
+
+    // Running total of the events cached across all transactions, maintained by the implementations
+    // so that it does not have to be computed by iterating all transactions on every enqueued event
+    protected int transactionEvents;
+
+    /**
+     * @param processedTransactionsMax the most recently processed transactions to remember, {@code 0} for no cap
+     */
+    protected AbstractLogMinerTransactionCache(int processedTransactionsMax) {
+        this.processedTransactions = new ProcessedTransactions(processedTransactionsMax);
+    }
 
     @Override
-    public void abandon(T transaction) {
+    public int getTransactionEvents() {
+        return transactionEvents;
+    }
+
+    @Override
+    public void addTransactionEvent(Transaction transaction, int eventKey, LogMinerEvent event) {
+        if (event.isRollbackFlag()) {
+            transactionsWithRollbacks.add(transaction.getTransactionId());
+        }
+    }
+
+    @Override
+    public boolean hasRollbackEvents(Transaction transaction) {
+        return transactionsWithRollbacks.contains(transaction.getTransactionId());
+    }
+
+    @Override
+    public void removeTransactionEvents(Transaction transaction) {
+        transactionsWithRollbacks.remove(transaction.getTransactionId());
+    }
+
+    @Override
+    public void clear() {
+        transactionsWithRollbacks.clear();
+        processedTransactions.clear();
+        activeBatch = 0;
+    }
+
+    @Override
+    public void markTransactionProcessed(String transactionId, Scn endScn) {
+        processedTransactions.add(transactionId, endScn);
+    }
+
+    @Override
+    public boolean isTransactionProcessed(String transactionId) {
+        return processedTransactions.contains(transactionId);
+    }
+
+    @Override
+    public void removeProcessedTransactionsBefore(Scn scn) {
+        processedTransactions.removeBefore(scn);
+    }
+
+    @Override
+    public int getProcessedTransactionCount() {
+        return processedTransactions.size();
+    }
+
+    @Override
+    public void abandon(Transaction transaction) {
         abandonedTransactions.add(transaction.getTransactionId());
     }
 
@@ -36,7 +106,57 @@ public abstract class AbstractLogMinerTransactionCache<T extends Transaction> im
     }
 
     @Override
-    public void resetTransactionToStart(T transaction) {
+    public void beginBatch() {
+        // Zero means that no pass is in progress, and a transaction never marked has the pass number zero
+        lastBatch = lastBatch == Integer.MAX_VALUE ? 1 : lastBatch + 1;
+        activeBatch = lastBatch;
+        transactions(stream -> stream.forEach(transaction -> transaction.markBatchStart(activeBatch, getTransactionEventCount(transaction))));
+    }
+
+    @Override
+    public void completeBatch() {
+        activeBatch = 0;
+    }
+
+    @Override
+    public List<Transaction> discardBatch() {
+        if (activeBatch == 0) {
+            return List.of();
+        }
+
+        // A transaction the pass did not mark was added by it
+        final List<Transaction> added = streamTransactionsAndReturn(stream -> stream
+                .filter(transaction -> !transaction.isMarkedByBatch(activeBatch))
+                .toList());
+        for (Transaction transaction : added) {
+            removeTransactionEvents(transaction);
+            removeTransaction(transaction);
+        }
+
+        // The others were in progress when the pass started; a transaction the pass committed is gone already.
+        // A transaction keeps its place in transactionsWithRollbacks even when its only rollback rows came from
+        // this pass: at worst its commit runs an undo pass that finds nothing, and the rows are usually read again
+        transactions(stream -> stream.forEach(transaction -> {
+            transactionEvents -= truncateTransactionEvents(transaction, transaction.getEventCountAtBatchStart());
+            // The pass may have advanced the event keys without adding an event, so they rewind on their own
+            transaction.rewindToBatchStart();
+        }));
+
+        activeBatch = 0;
+        return added;
+    }
+
+    /**
+     * Drops the events of a transaction from the given position on.
+     *
+     * @param transaction the transaction, should not be {@code null}
+     * @param count the number of events to keep
+     * @return the number of events dropped
+     */
+    protected abstract int truncateTransactionEvents(Transaction transaction, int count);
+
+    @Override
+    public void resetTransactionToStart(Transaction transaction) {
         transaction.start();
     }
 
@@ -49,7 +169,7 @@ public abstract class AbstractLogMinerTransactionCache<T extends Transaction> im
                 .map(transaction -> new ScnDetails(transaction.getStartScn(), transaction.getChangeTime())));
     }
 
-    private int compareTransactionScnDetails(T first, T second) {
+    protected int compareTransactionScnDetails(Transaction first, Transaction second) {
         int scnComparison = first.getStartScn().compareTo(second.getStartScn());
         if (scnComparison != 0) {
             return scnComparison;

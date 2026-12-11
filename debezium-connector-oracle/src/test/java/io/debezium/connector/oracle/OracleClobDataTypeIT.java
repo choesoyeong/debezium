@@ -29,7 +29,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.debezium.config.Configuration;
-import io.debezium.connector.oracle.junit.SkipWhenAdapterNameIs;
 import io.debezium.connector.oracle.junit.SkipWhenAdapterNameIsNot;
 import io.debezium.connector.oracle.junit.SkipWhenLogMiningStrategyIs;
 import io.debezium.connector.oracle.util.TestHelper;
@@ -1072,7 +1071,7 @@ public class OracleClobDataTypeIT extends AbstractAsyncEngineConnectorTest {
 
     @Test
     @FixFor({ "DBZ-2948", "DBZ-5773" })
-    @SkipWhenAdapterNameIs(value = SkipWhenAdapterNameIs.AdapterName.OLR, reason = "OpenLogReplicator does not differentiate between LOB operations")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "LOB_ERASE is propagated as an UPDATE by XStream (debezium/dbz#579); OpenLogReplicator does not differentiate between LOB operations")
     public void shouldNotStreamAnyChangesWhenLobEraseIsDetected() throws Exception {
         String ddl = "CREATE TABLE CLOB_TEST ("
                 + "ID numeric(9,0), "
@@ -1176,6 +1175,279 @@ public class OracleClobDataTypeIT extends AbstractAsyncEngineConnectorTest {
         assertThat(after.get("VAL_CLOB")).isEqualTo(getUnavailableValuePlaceholder(config));
 
         assertNoRecordsToConsume();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#579")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.XSTREAM, reason = "debezium/dbz#579 XStream-specific: LOB_WRITE re-reads CLOB from source")
+    public void shouldStreamUpdateWithReselectedValueForXStreamLobWriteAppend() throws Exception {
+        String ddl = "CREATE TABLE CLOB_TEST ("
+                + "ID numeric(9,0), "
+                + "VAL_CLOB clob, "
+                + "primary key(id))";
+
+        connection.execute(ddl);
+        TestHelper.streamTable(connection, "debezium.clob_test");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.CLOB_TEST")
+                .with(OracleConnectorConfig.LOB_ENABLED, true)
+                .build();
+
+        start(OracleConnector.class, config);
+        assertConnectorIsRunning();
+        waitForSnapshotToBeCompleted(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+        // Insert a known CLOB prefix.
+        String initial = part(JSON_DATA, 0, 8000);
+        Clob initialClob = createClob(initial);
+        connection.prepareQuery("INSERT INTO CLOB_TEST VALUES (1, ?)", p -> p.setClob(1, initialClob), null);
+        connection.commit();
+        consumeRecordsByTopic(1); // discard INSERT
+
+        // WRITEAPPEND 4 characters. XStream emits LOB_WRITE; the adapter should reselect
+        // and surface the full post-append CLOB, not the 4-character delta.
+        final String appended = "abcd";
+        connection.prepareQuery(
+                "DECLARE loc CLOB; BEGIN "
+                        + "  SELECT VAL_CLOB INTO loc FROM CLOB_TEST WHERE ID = 1 FOR UPDATE; "
+                        + "  DBMS_LOB.OPEN(loc, DBMS_LOB.LOB_READWRITE); "
+                        + "  DBMS_LOB.WRITEAPPEND(loc, ?, ?); "
+                        + "  DBMS_LOB.CLOSE(loc); "
+                        + "END;",
+                p -> {
+                    p.setInt(1, appended.length());
+                    p.setString(2, appended);
+                },
+                null);
+        connection.commit();
+
+        SourceRecords records = consumeRecordsByTopic(1);
+        assertThat(records.recordsForTopic(topicName("CLOB_TEST"))).hasSize(1);
+
+        SourceRecord record = records.recordsForTopic(topicName("CLOB_TEST")).get(0);
+        VerifyRecord.isValidUpdate(record, "ID", 1);
+
+        Struct after = after(record);
+        assertThat(after.get("ID")).isEqualTo(1);
+        assertThat(after.get("VAL_CLOB")).isEqualTo(initial + appended);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#579")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.XSTREAM, reason = "debezium/dbz#579 XStream-specific: LOB_TRIM re-reads CLOB from source")
+    public void shouldStreamUpdateWithReselectedValueForXStreamLobTrim() throws Exception {
+        String ddl = "CREATE TABLE CLOB_TEST ("
+                + "ID numeric(9,0), "
+                + "VAL_CLOB clob, "
+                + "primary key(id))";
+
+        connection.execute(ddl);
+        TestHelper.streamTable(connection, "debezium.clob_test");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.CLOB_TEST")
+                .with(OracleConnectorConfig.LOB_ENABLED, true)
+                .build();
+
+        start(OracleConnector.class, config);
+        assertConnectorIsRunning();
+        waitForSnapshotToBeCompleted(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+        String initial = part(JSON_DATA, 0, 8000);
+        Clob initialClob = createClob(initial);
+        connection.prepareQuery("INSERT INTO CLOB_TEST VALUES (1, ?)", p -> p.setClob(1, initialClob), null);
+        connection.commit();
+        consumeRecordsByTopic(1); // discard INSERT
+
+        // Trim the CLOB to 5000 chars. XStream emits LOB_TRIM without chunk data;
+        // the adapter reselects and emits UPDATE with the truncated value.
+        connection.execute(
+                "DECLARE loc CLOB; BEGIN "
+                        + "  SELECT VAL_CLOB INTO loc FROM CLOB_TEST WHERE ID = 1 FOR UPDATE; "
+                        + "  DBMS_LOB.TRIM(loc, 5000); "
+                        + "END;");
+        connection.commit();
+
+        SourceRecords records = consumeRecordsByTopic(1);
+        assertThat(records.recordsForTopic(topicName("CLOB_TEST"))).hasSize(1);
+
+        SourceRecord record = records.recordsForTopic(topicName("CLOB_TEST")).get(0);
+        VerifyRecord.isValidUpdate(record, "ID", 1);
+
+        Struct after = after(record);
+        assertThat(after.get("ID")).isEqualTo(1);
+        assertThat(after.get("VAL_CLOB")).isEqualTo(part(JSON_DATA, 0, 5000));
+    }
+
+    @Test
+    @FixFor("debezium/dbz#579")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.XSTREAM, reason = "debezium/dbz#579 XStream-specific: LOB_ERASE re-reads CLOB from source")
+    public void shouldStreamUpdateWithReselectedValueForXStreamLobErase() throws Exception {
+        String ddl = "CREATE TABLE CLOB_TEST ("
+                + "ID numeric(9,0), "
+                + "VAL_CLOB clob, "
+                + "primary key(id))";
+
+        connection.execute(ddl);
+        TestHelper.streamTable(connection, "debezium.clob_test");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.CLOB_TEST")
+                .with(OracleConnectorConfig.LOB_ENABLED, true)
+                .build();
+
+        start(OracleConnector.class, config);
+        assertConnectorIsRunning();
+        waitForSnapshotToBeCompleted(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+        String initial = part(JSON_DATA, 0, 8000);
+        Clob initialClob = createClob(initial);
+        connection.prepareQuery("INSERT INTO CLOB_TEST VALUES (1, ?)", p -> p.setClob(1, initialClob), null);
+        connection.commit();
+        consumeRecordsByTopic(1); // discard INSERT
+
+        // ERASE 100 chars starting at offset 1. Oracle replaces erased chars with spaces
+        // in CLOBs, so the reselected value has ' ' over positions 0..99.
+        connection.execute(
+                "DECLARE loc CLOB; amount integer := 100; BEGIN "
+                        + "  SELECT VAL_CLOB INTO loc FROM CLOB_TEST WHERE ID = 1 FOR UPDATE; "
+                        + "  DBMS_LOB.ERASE(loc, amount, 1); "
+                        + "END;");
+        connection.commit();
+
+        SourceRecords records = consumeRecordsByTopic(1);
+        assertThat(records.recordsForTopic(topicName("CLOB_TEST"))).hasSize(1);
+
+        SourceRecord record = records.recordsForTopic(topicName("CLOB_TEST")).get(0);
+        VerifyRecord.isValidUpdate(record, "ID", 1);
+
+        StringBuilder expected = new StringBuilder(initial);
+        for (int i = 0; i < 100; i++) {
+            expected.setCharAt(i, ' ');
+        }
+
+        Struct after = after(record);
+        assertThat(after.get("ID")).isEqualTo(1);
+        assertThat(after.get("VAL_CLOB")).isEqualTo(expected.toString());
+    }
+
+    @Test
+    @FixFor("debezium/dbz#579")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.XSTREAM, reason = "debezium/dbz#579 XStream-specific: LOB_WRITE cannot be re-read without a primary key")
+    public void shouldStreamUpdateWithUnavailablePlaceholderForXStreamLobWriteWithoutPrimaryKey() throws Exception {
+        String ddl = "CREATE TABLE CLOB_TEST ("
+                + "ID numeric(9,0), "
+                + "VAL_CLOB clob)";
+
+        connection.execute(ddl);
+        TestHelper.streamTable(connection, "debezium.clob_test");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.CLOB_TEST")
+                .with(OracleConnectorConfig.LOB_ENABLED, true)
+                .build();
+
+        start(OracleConnector.class, config);
+        assertConnectorIsRunning();
+        waitForSnapshotToBeCompleted(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+        String initial = part(JSON_DATA, 0, 8000);
+        Clob initialClob = createClob(initial);
+        connection.prepareQuery("INSERT INTO CLOB_TEST VALUES (1, ?)", p -> p.setClob(1, initialClob), null);
+        connection.commit();
+        consumeRecordsByTopic(1); // discard INSERT
+
+        // Without a primary key the connector cannot re-select the full CLOB, so the LOB_WRITE
+        // must surface as an UPDATE carrying the unavailable value placeholder rather than the
+        // partial chunk that DBMS_LOB.WRITEAPPEND sent.
+        final String appended = "abcd";
+        connection.prepareQuery(
+                "DECLARE loc CLOB; BEGIN "
+                        + "  SELECT VAL_CLOB INTO loc FROM CLOB_TEST WHERE ID = 1 FOR UPDATE; "
+                        + "  DBMS_LOB.OPEN(loc, DBMS_LOB.LOB_READWRITE); "
+                        + "  DBMS_LOB.WRITEAPPEND(loc, ?, ?); "
+                        + "  DBMS_LOB.CLOSE(loc); "
+                        + "END;",
+                p -> {
+                    p.setInt(1, appended.length());
+                    p.setString(2, appended);
+                },
+                null);
+        connection.commit();
+
+        SourceRecords records = consumeRecordsByTopic(1);
+        assertThat(records.recordsForTopic(topicName("CLOB_TEST"))).hasSize(1);
+
+        SourceRecord record = records.recordsForTopic(topicName("CLOB_TEST")).get(0);
+        VerifyRecord.isValidUpdate(record);
+
+        Struct after = after(record);
+        assertThat(after.get("ID")).isEqualTo(1);
+        assertThat(after.get("VAL_CLOB")).isEqualTo(getUnavailableValuePlaceholder(config));
+    }
+
+    @Test
+    @FixFor("debezium/dbz#579")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.XSTREAM, reason = "debezium/dbz#579 XStream-specific: LOB_WRITE re-read finds no row at the commit SCN")
+    public void shouldStreamUpdateWithUnavailablePlaceholderForXStreamLobWriteWhenRowDeletedInSameTransaction() throws Exception {
+        String ddl = "CREATE TABLE CLOB_TEST ("
+                + "ID numeric(9,0), "
+                + "VAL_CLOB clob, "
+                + "primary key(id))";
+
+        connection.execute(ddl);
+        TestHelper.streamTable(connection, "debezium.clob_test");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.CLOB_TEST")
+                .with(OracleConnectorConfig.LOB_ENABLED, true)
+                .build();
+
+        start(OracleConnector.class, config);
+        assertConnectorIsRunning();
+        waitForSnapshotToBeCompleted(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+        String initial = part(JSON_DATA, 0, 8000);
+        Clob initialClob = createClob(initial);
+        connection.prepareQuery("INSERT INTO CLOB_TEST VALUES (1, ?)", p -> p.setClob(1, initialClob), null);
+        connection.commit();
+        consumeRecordsByTopic(1); // discard INSERT
+
+        // Append to the CLOB and delete the row in the same transaction. The re-select runs
+        // AS OF the commit SCN, where the row no longer exists, so the LOB_WRITE must surface
+        // as an UPDATE carrying the unavailable value placeholder, followed by the DELETE.
+        final String appended = "abcd";
+        connection.prepareQuery(
+                "DECLARE loc CLOB; BEGIN "
+                        + "  SELECT VAL_CLOB INTO loc FROM CLOB_TEST WHERE ID = 1 FOR UPDATE; "
+                        + "  DBMS_LOB.OPEN(loc, DBMS_LOB.LOB_READWRITE); "
+                        + "  DBMS_LOB.WRITEAPPEND(loc, ?, ?); "
+                        + "  DBMS_LOB.CLOSE(loc); "
+                        + "  DELETE FROM CLOB_TEST WHERE ID = 1; "
+                        + "END;",
+                p -> {
+                    p.setInt(1, appended.length());
+                    p.setString(2, appended);
+                },
+                null);
+        connection.commit();
+
+        SourceRecords records = consumeRecordsByTopic(3);
+        assertThat(records.recordsForTopic(topicName("CLOB_TEST"))).hasSize(3);
+
+        SourceRecord update = records.recordsForTopic(topicName("CLOB_TEST")).get(0);
+        VerifyRecord.isValidUpdate(update, "ID", 1);
+
+        Struct after = after(update);
+        assertThat(after.get("ID")).isEqualTo(1);
+        assertThat(after.get("VAL_CLOB")).isEqualTo(getUnavailableValuePlaceholder(config));
+
+        SourceRecord delete = records.recordsForTopic(topicName("CLOB_TEST")).get(1);
+        VerifyRecord.isValidDelete(delete, "ID", 1);
+
+        SourceRecord tombstone = records.recordsForTopic(topicName("CLOB_TEST")).get(2);
+        VerifyRecord.isValidTombstone(tombstone, "ID", 1);
     }
 
     @Test
@@ -1908,7 +2180,7 @@ public class OracleClobDataTypeIT extends AbstractAsyncEngineConnectorTest {
     }
 
     @Test
-    @FixFor("DBZ-4366")
+    @FixFor({ "DBZ-4366", "debezium/dbz#3100" })
     @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Xstream marks chunks as end of rows")
     public void shouldStreamClobsWrittenInChunkedMode() throws Exception {
         TestHelper.dropTable(connection, "dbz4366");
@@ -1949,16 +2221,51 @@ public class OracleClobDataTypeIT extends AbstractAsyncEngineConnectorTest {
             connection.prepareQuery(fillQuery, ps -> ps.setString(1, part(JSON_DATA, 0, 1024)), null);
             connection.execute("COMMIT");
 
-            SourceRecords records = consumeRecordsByTopic(1);
-            assertThat(records.recordsForTopic(topicName("DBZ4366"))).hasSize(1);
+            // Only the first write to each LOB column is in-line, and since the writes alternate between the two columns,
+            // they're treated as 2 independent events. Because there are no interwoven events for other rows, the third
+            // event is seen as a sequential write operation, where the 1023 out-of-line writes per column get merged.
+            final SourceRecords records = consumeRecordsByTopic(3);
+            final List<SourceRecord> topicRecords = records.recordsForTopic(topicName("DBZ4366"));
+            assertThat(topicRecords).hasSize(3);
 
-            SourceRecord record = records.recordsForTopic(topicName("DBZ4366")).get(0);
-            Struct after = ((Struct) record.value()).getStruct(Envelope.FieldName.AFTER);
-            assertThat(after.get("ID")).isEqualTo(1);
-            String clobval = (String) after.get("VAL_CLOB");
-            assertThat(clobval.length()).isEqualTo(1024 * 1024);
-            String nclobval = (String) after.get("VAL_NCLOB");
-            assertThat(nclobval.length()).isEqualTo(1024 * 1024);
+            final String chunk = part(JSON_DATA, 0, 1024);
+            final String full = chunk.repeat(1024);
+            final String placeholder = getUnavailableValuePlaceholder(config);
+
+            for (int eventIndex = 0; eventIndex < 3; eventIndex++) {
+                final Struct value = (Struct) topicRecords.get(eventIndex).value();
+                assertThat(value.getString(Envelope.FieldName.OPERATION)).isEqualTo(eventIndex == 0 ? "c" : "u");
+
+                final Struct before = value.getStruct(Envelope.FieldName.BEFORE);
+                if (eventIndex == 0) {
+                    assertThat(before).isNull();
+                }
+                else {
+                    assertThat(before).isNotNull();
+                    assertThat(before.get("VAL_CLOB")).isEqualTo(placeholder);
+                    assertThat(before.get("VAL_NCLOB")).isEqualTo(placeholder);
+                }
+
+                final Struct after = value.getStruct(Envelope.FieldName.AFTER);
+                assertThat(after.get("ID")).isEqualTo(1);
+
+                switch (eventIndex) {
+                    case 0 -> {
+                        // The first write to VAL_CLOB is part of the insert
+                        assertThat(after.get("VAL_CLOB")).isEqualTo(chunk);
+                        assertThat(after.get("VAL_NCLOB")).isEqualTo("");
+                    }
+                    case 1 -> {
+                        assertThat(after.get("VAL_CLOB")).isEqualTo(placeholder);
+                        assertThat(after.get("VAL_NCLOB")).isEqualTo(chunk);
+                    }
+                    default -> {
+                        // Out-of-line writes of both columns are merged into the last event
+                        assertThat(after.get("VAL_CLOB")).isEqualTo(full);
+                        assertThat(after.get("VAL_NCLOB")).isEqualTo(full);
+                    }
+                }
+            }
 
             // As a sanity check, there should be no more records.
             assertNoRecordsToConsume();
@@ -2700,6 +3007,213 @@ public class OracleClobDataTypeIT extends AbstractAsyncEngineConnectorTest {
         finally {
             TestHelper.dropTable(connection, "DBZ7790");
         }
+    }
+
+    @Test
+    @FixFor({ "debezium/dbz#1917", "debezium/dbz#3100" })
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.LOGMINER_BUFFERED)
+    public void shouldRollbackExactlyOneOperation() throws Exception {
+        TestHelper.dropTable(connection, "DBZ1917");
+        try {
+            connection.execute("CREATE TABLE DBZ1917(id numeric(9,0), DATA CLOB, DATA2 CLOB)");
+            TestHelper.streamTable(connection, "DBZ1917");
+
+            Configuration config = TestHelper.defaultConfig()
+                    .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.DBZ1917")
+                    .with(OracleConnectorConfig.LOB_ENABLED, "true")
+                    .build();
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+            connection.execute(
+                    "INSERT INTO DBZ1917(id,data) VALUES (1,'insert 1')",
+                    "SAVEPOINT s1",
+                    "UPDATE DBZ1917 SET data2 = 'update 1' WHERE id = 1",
+                    "ROLLBACK TO SAVEPOINT s1",
+
+                    "UPDATE DBZ1917 SET data = 'update 2' WHERE id = 1",
+                    "SAVEPOINT s2",
+                    "UPDATE DBZ1917 SET data = 'update 3' WHERE id = 1",
+                    "ROLLBACK TO SAVEPOINT s2",
+
+                    "SAVEPOINT s3",
+                    "UPDATE DBZ1917 SET data2 = 'update 4' WHERE id = 1",
+                    "ROLLBACK TO SAVEPOINT s3",
+                    "INSERT INTO DBZ1917 (id,data) VALUES (2,'insert 2')");
+
+            List<SourceRecord> tableRecords = consumeRecordsByTopic(3).recordsForTopic(topicName("DBZ1917"));
+            assertThat(tableRecords).hasSize(3);
+
+            SourceRecord insert1 = tableRecords.get(0);
+            assertThat(getAfterField(insert1, "ID")).isEqualTo(1);
+            assertThat(getAfterField(insert1, "DATA")).isEqualTo("insert 1");
+            assertThat(getAfterField(insert1, "DATA2")).isNull();
+
+            SourceRecord update1 = tableRecords.get(1);
+            assertThat(getAfterField(update1, "ID")).isEqualTo(1);
+            assertThat(getAfterField(update1, "DATA")).isEqualTo("update 2");
+            assertThat(getAfterField(update1, "DATA2")).isEqualTo(getUnavailableValuePlaceholder(config));
+
+            SourceRecord insert2 = tableRecords.get(2);
+            assertThat(getAfterField(insert2, "ID")).isEqualTo(2);
+            assertThat(getAfterField(insert2, "DATA")).isEqualTo("insert 2");
+            assertThat(getAfterField(insert2, "DATA2")).isNull();
+
+            stopConnector();
+        }
+        finally {
+            TestHelper.dropTable(connection, "DBZ1917");
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3100")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Only LogMiner merges LOB events at commit")
+    public void shouldStreamUpdateOfOutOfLineClobAsSeparateEventAfterInsertInSameTransaction() throws Exception {
+        shouldStreamUpdateOfOutOfLineClobAsSeparateEventAfterInsertInSameTransaction("");
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3100")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Only LogMiner merges LOB events at commit")
+    public void shouldStreamUpdateOfOutOfLineClobAsSeparateEventAfterInsertInSameTransactionUsingBasicFileStorage() throws Exception {
+        // With BasicFile storage the trim that ends an update has a locator of its own
+        shouldStreamUpdateOfOutOfLineClobAsSeparateEventAfterInsertInSameTransaction(" LOB(data) STORE AS BASICFILE");
+    }
+
+    private void shouldStreamUpdateOfOutOfLineClobAsSeparateEventAfterInsertInSameTransaction(String storageClause) throws Exception {
+        TestHelper.dropTable(connection, "DBZ3100");
+        try {
+            connection.execute("CREATE TABLE DBZ3100 (id numeric(9,0) primary key, name varchar2(50), data clob)" + storageClause);
+            TestHelper.streamTable(connection, "DBZ3100");
+
+            Configuration config = TestHelper.defaultConfig()
+                    .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.DBZ3100")
+                    .with(OracleConnectorConfig.LOB_ENABLED, true)
+                    .build();
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+            // An update of only a value that is not stored in the row has no UPDATE row in the redo
+            connection.execute(
+                    "INSERT INTO DBZ3100 (id,name,data) VALUES (1,'first',TO_CLOB(RPAD('a',4000,'a')) || TO_CLOB(RPAD('b',4000,'b')))",
+                    "UPDATE DBZ3100 SET data = TO_CLOB(RPAD('c',4000,'c')) || TO_CLOB(RPAD('d',4000,'d')) WHERE id = 1",
+                    "UPDATE DBZ3100 SET name = 'second', data = TO_CLOB(RPAD('e',4000,'e')) || TO_CLOB(RPAD('f',4000,'f')) WHERE id = 1",
+                    "UPDATE DBZ3100 SET data = TO_CLOB(RPAD('g',4000,'g')) || TO_CLOB(RPAD('h',4000,'h')) WHERE id = 1");
+
+            final List<SourceRecord> records = consumeRecordsByTopic(4).recordsForTopic(topicName("DBZ3100"));
+            assertThat(records).hasSize(4);
+            VerifyRecord.isValidInsert(records.get(0), "ID", 1);
+            VerifyRecord.isValidUpdate(records.get(1), "ID", 1);
+            VerifyRecord.isValidUpdate(records.get(2), "ID", 1);
+            VerifyRecord.isValidUpdate(records.get(3), "ID", 1);
+            assertThat(getAfterField(records.get(0), "DATA")).isEqualTo("a".repeat(4000) + "b".repeat(4000));
+            assertThat(getAfterField(records.get(1), "DATA")).isEqualTo("c".repeat(4000) + "d".repeat(4000));
+            assertThat(getAfterField(records.get(2), "NAME")).isEqualTo("second");
+            assertThat(getAfterField(records.get(2), "DATA")).isEqualTo("e".repeat(4000) + "f".repeat(4000));
+            assertThat(getAfterField(records.get(3), "DATA")).isEqualTo("g".repeat(4000) + "h".repeat(4000));
+
+            assertThat(records).extracting(r -> ((Struct) r.value()).getStruct("source").getInt64("txSeq")).isSorted();
+        }
+        finally {
+            TestHelper.dropTable(connection, "DBZ3100");
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3100")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Only LogMiner merges LOB events at commit")
+    public void shouldStreamTableWithoutLobAfterTableWithLobInChangeOrder() throws Exception {
+        TestHelper.dropTable(connection, "DBZ3100");
+        try {
+            connection.execute("CREATE TABLE CLOB_TEST (id numeric(9,0) primary key, name varchar2(50), data clob)");
+            connection.execute("CREATE TABLE DBZ3100 (id numeric(9,0) primary key, name varchar2(50))");
+            TestHelper.streamTable(connection, "CLOB_TEST");
+            TestHelper.streamTable(connection, "DBZ3100");
+
+            Configuration config = TestHelper.defaultConfig()
+                    .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.CLOB_TEST,DEBEZIUM\\.DBZ3100")
+                    .with(OracleConnectorConfig.LOB_ENABLED, true)
+                    .build();
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+            connection.execute(
+                    "INSERT INTO CLOB_TEST (id,name,data) VALUES (1,'parent','insert 1')",
+                    "INSERT INTO DBZ3100 (id,name) VALUES (1,'child')");
+
+            final List<SourceRecord> records = consumeRecordsByTopic(2).allRecordsInOrder();
+            assertThat(records).hasSize(2);
+            assertThat(records).extracting(SourceRecord::topic).containsExactly(topicName("CLOB_TEST"), topicName("DBZ3100"));
+
+            stopConnector();
+        }
+        finally {
+            TestHelper.dropTable(connection, "DBZ3100");
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3100")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Only LogMiner merges LOB events at commit")
+    public void shouldStreamRowsWithLobInChangeOrderWhenLaterRowIsDeleted() throws Exception {
+        connection.execute("CREATE TABLE CLOB_TEST (id numeric(9,0) primary key, name varchar2(50), data clob)");
+        TestHelper.streamTable(connection, "CLOB_TEST");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.CLOB_TEST")
+                .with(OracleConnectorConfig.LOB_ENABLED, true)
+                .with(OracleConnectorConfig.TOMBSTONES_ON_DELETE, false)
+                .build();
+        start(OracleConnector.class, config);
+        assertConnectorIsRunning();
+        waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+        connection.execute(
+                "INSERT INTO CLOB_TEST (id,name,data) VALUES (1,'first','insert 1')",
+                "INSERT INTO CLOB_TEST (id,name,data) VALUES (2,'second','insert 2')",
+                "DELETE FROM CLOB_TEST WHERE id = 2");
+
+        final List<SourceRecord> records = consumeRecordsByTopic(3).recordsForTopic(topicName("CLOB_TEST"));
+        assertThat(records).hasSize(3);
+        VerifyRecord.isValidInsert(records.get(0), "ID", 1);
+        VerifyRecord.isValidInsert(records.get(1), "ID", 2);
+        VerifyRecord.isValidDelete(records.get(2), "ID", 2);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3100")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Only LogMiner merges LOB events at commit")
+    public void shouldStreamLaterUpdateOfRowAsSeparateEventWhenAnotherRowChangedInBetween() throws Exception {
+        connection.execute("CREATE TABLE CLOB_TEST (id numeric(9,0) primary key, name varchar2(50), data clob)");
+        TestHelper.streamTable(connection, "CLOB_TEST");
+
+        Configuration config = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.CLOB_TEST")
+                .with(OracleConnectorConfig.LOB_ENABLED, true)
+                .build();
+        start(OracleConnector.class, config);
+        assertConnectorIsRunning();
+        waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+        connection.execute(
+                "INSERT INTO CLOB_TEST (id,name,data) VALUES (1,'first','insert 1')",
+                "INSERT INTO CLOB_TEST (id,name,data) VALUES (2,'second','insert 2')",
+                "UPDATE CLOB_TEST SET name = 'updated' WHERE id = 1");
+
+        final List<SourceRecord> records = consumeRecordsByTopic(3).recordsForTopic(topicName("CLOB_TEST"));
+        assertThat(records).hasSize(3);
+        VerifyRecord.isValidInsert(records.get(0), "ID", 1);
+        VerifyRecord.isValidInsert(records.get(1), "ID", 2);
+        VerifyRecord.isValidUpdate(records.get(2), "ID", 1);
+        assertThat(getAfterField(records.get(0), "NAME")).isEqualTo("first");
+        assertThat(getAfterField(records.get(0), "DATA")).isEqualTo("insert 1");
+        assertThat(getAfterField(records.get(2), "NAME")).isEqualTo("updated");
+
+        assertThat(records).extracting(r -> ((Struct) r.value()).getStruct("source").getInt64("txSeq")).isSorted();
     }
 
     private String createRandomStringWithAlphaNumeric(int length) {

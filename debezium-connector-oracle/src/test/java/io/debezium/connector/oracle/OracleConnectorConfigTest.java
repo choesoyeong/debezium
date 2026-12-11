@@ -6,7 +6,7 @@
 package io.debezium.connector.oracle;
 
 import static io.debezium.connector.oracle.OracleConnectorConfig.LOG_MINING_ARCHIVE_LOG_ONLY_MODE;
-import static io.debezium.connector.oracle.OracleConnectorConfig.LOG_MINING_BUFFER_INFINISPAN_CACHE_TRANSACTIONS;
+import static io.debezium.connector.oracle.OracleConnectorConfig.LOG_MINING_BUFFER_INFINISPAN_CACHE_EVENTS;
 import static io.debezium.connector.oracle.OracleConnectorConfig.LOG_MINING_BUFFER_TYPE;
 import static io.debezium.connector.oracle.OracleConnectorConfig.SIGNAL_DATA_COLLECTION;
 import static io.debezium.connector.oracle.OracleConnectorConfig.validateEhCacheGlobalConfigField;
@@ -31,6 +31,7 @@ import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.config.Field;
 import io.debezium.doc.FixFor;
+import io.debezium.junit.logging.LogInterceptor;
 import io.debezium.storage.kafka.history.KafkaSchemaHistory;
 
 public class OracleConnectorConfigTest {
@@ -213,7 +214,7 @@ public class OracleConnectorConfigTest {
     }
 
     @Test
-    @FixFor("DBZ-3557")
+    @FixFor({ "DBZ-3557", "debezium/dbz#2787" })
     public void testSnapshotLockMode() throws Exception {
         final Field snapshotLockMode = OracleConnectorConfig.SNAPSHOT_LOCKING_MODE;
 
@@ -234,6 +235,17 @@ public class OracleConnectorConfigTest {
 
         connectorConfig = new OracleConnectorConfig(config);
         assertThat(connectorConfig.getSnapshotLockingMode().get().usesLocking()).isFalse();
+
+        config = Configuration.create()
+                .with(CommonConnectorConfig.TOPIC_PREFIX, "myserver")
+                .with(snapshotLockMode, "extended")
+                .build();
+
+        assertThat(config.validateAndRecord(Collections.singletonList(snapshotLockMode), LOGGER::error)).isTrue();
+
+        connectorConfig = new OracleConnectorConfig(config);
+        assertThat(connectorConfig.getSnapshotLockingMode().get()).isEqualTo(OracleConnectorConfig.SnapshotLockingMode.EXTENDED);
+        assertThat(connectorConfig.getSnapshotLockingMode().get().usesLocking()).isTrue();
     }
 
     @Test
@@ -326,7 +338,7 @@ public class OracleConnectorConfigTest {
     @FixFor("DBZ-8886")
     public void shouldReturnDefaultValueForInvalidLogMiningBufferWhenValidateLogMiningInfinispanCache() {
         Configuration configuration = Configuration.create()
-                .with(LOG_MINING_BUFFER_INFINISPAN_CACHE_TRANSACTIONS.name(), "aValue")
+                .with(LOG_MINING_BUFFER_INFINISPAN_CACHE_EVENTS.name(), "aValue")
                 .with(LOG_MINING_BUFFER_TYPE.name(), "null")
                 .build();
 
@@ -362,7 +374,7 @@ public class OracleConnectorConfigTest {
     @FixFor("DBZ-8886")
     public void shouldReturnValidValueForLogMiningBufferWhenValidateLogMiningBufferType() {
         final Configuration configuration = Configuration.create()
-                .with(LOG_MINING_BUFFER_INFINISPAN_CACHE_TRANSACTIONS.name(), "A_CORRECT_VALUE")
+                .with(LOG_MINING_BUFFER_INFINISPAN_CACHE_EVENTS.name(), "A_CORRECT_VALUE")
                 .with(LOG_MINING_BUFFER_TYPE.name(), "infinispan_embedded")
                 .build();
 
@@ -561,6 +573,178 @@ public class OracleConnectorConfigTest {
                 OracleConnectorConfig.LOG_MINING_BUFFER_TRACK_USERNAME,
                 OracleConnectorConfig.LOG_MINING_BUFFER_TRACK_CLIENT_ID);
         assertThat(config.validateAndRecord(fields, LOGGER::error)).isTrue();
+    }
+
+    @Test
+    @FixFor("dbz#2598")
+    public void testStrategiesWhoseDictionaryCanDriftFromTheRedoBeingMined() {
+        // Mining leans on the connector's own relational model for these strategies, because LogMiner
+        // can report an object that its data dictionary does not describe. A strategy added without
+        // deciding which side it falls on should fail here rather than silently drop such events.
+        assertThat(Stream.of(OracleConnectorConfig.LogMiningStrategy.values())
+                .filter(OracleConnectorConfig.LogMiningStrategy::isDictionaryMismatchPossible))
+                .containsExactlyInAnyOrder(
+                        OracleConnectorConfig.LogMiningStrategy.HYBRID,
+                        OracleConnectorConfig.LogMiningStrategy.DICTIONARY_FROM_FILE);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2984")
+    @SuppressWarnings("deprecation")
+    public void shouldWarnButPassValidationWhenRemovedCteQueryModeIsEnabled() {
+        final LogInterceptor logInterceptor = new LogInterceptor(OracleConnectorConfig.class);
+        final Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_USE_CTE_QUERY, true)
+                .with(OracleConnectorConfig.LOG_MINING_QUERY_FILTER_MODE, "none")
+                .build();
+
+        final List<Field> fields = List.of(OracleConnectorConfig.LOG_MINING_USE_CTE_QUERY);
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isTrue();
+        assertThat(logInterceptor.containsWarnMessage("is no longer supported, the CTE query mode has been removed")).isTrue();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2984")
+    @SuppressWarnings("deprecation")
+    public void shouldNotDisableWindowMaxMsWhenRemovedCteQueryModeIsEnabled() {
+        final LogInterceptor logInterceptor = new LogInterceptor(OracleConnectorConfig.class);
+        final Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_USE_CTE_QUERY, true)
+                .with(OracleConnectorConfig.LOG_MINING_QUERY_FILTER_MODE, "in")
+                .with(OracleConnectorConfig.LOG_MINING_WINDOW_MAX_MS, 5000L)
+                .build();
+
+        final OracleConnectorConfig connectorConfig = new OracleConnectorConfig(config);
+        assertThat(connectorConfig.getLogMiningWindowMaxMs()).isEqualTo(Duration.ofMillis(5000L));
+
+        // The removal warning is only raised during validation, not each time the configuration is built
+        assertThat(logInterceptor.containsWarnMessage("CTE query mode")).isFalse();
+        assertThat(logInterceptor.containsWarnMessage("log.mining.use.cte.query")).isFalse();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3116")
+    public void shouldUseDefaultLogMiningPollInterval() {
+        final OracleConnectorConfig connectorConfig = new OracleConnectorConfig(logMinerConfig("logminer").build());
+        assertThat(connectorConfig.getLogMiningPollInterval()).isEqualTo(Duration.ofSeconds(1));
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3116")
+    public void shouldUseConfiguredLogMiningPollInterval() {
+        final Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_POLL_INTERVAL_MS, 5000L)
+                .build();
+
+        final List<Field> fields = List.of(OracleConnectorConfig.LOG_MINING_POLL_INTERVAL_MS);
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isTrue();
+        assertThat(new OracleConnectorConfig(config).getLogMiningPollInterval()).isEqualTo(Duration.ofMillis(5000L));
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3116")
+    public void shouldFailValidationWhenLogMiningPollIntervalIsNotPositive() {
+        final Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_POLL_INTERVAL_MS, 0L)
+                .build();
+
+        final List<Field> fields = List.of(OracleConnectorConfig.LOG_MINING_POLL_INTERVAL_MS);
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isFalse();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    @SuppressWarnings("deprecation")
+    public void shouldWarnButPassValidationWhenRemovedSchemaChangesCacheOptionsAreSet() {
+        final LogInterceptor logInterceptor = new LogInterceptor(OracleConnectorConfig.class);
+        final Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_TYPE, OracleConnectorConfig.LogMiningBufferType.INFINISPAN_EMBEDDED)
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_INFINISPAN_CACHE_SCHEMA_CHANGES, "<local-cache/>")
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_EHCACHE_SCHEMA_CHANGES_CONFIG, "<cache/>")
+                .build();
+
+        final List<Field> fields = List.of(OracleConnectorConfig.LOG_MINING_BUFFER_INFINISPAN_CACHE_SCHEMA_CHANGES,
+                OracleConnectorConfig.LOG_MINING_BUFFER_EHCACHE_SCHEMA_CHANGES_CONFIG);
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isTrue();
+        assertThat(logInterceptor.containsWarnMessage("The 'log.mining.buffer.infinispan.cache.schema_changes' option is no longer used")).isTrue();
+        assertThat(logInterceptor.containsWarnMessage("The 'log.mining.buffer.ehcache.schemachanges.config' option is no longer used")).isTrue();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2943")
+    @SuppressWarnings("deprecation")
+    public void shouldNotRequireRemovedSchemaChangesCacheOptions() {
+        final LogInterceptor logInterceptor = new LogInterceptor(OracleConnectorConfig.class);
+        final Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_TYPE, OracleConnectorConfig.LogMiningBufferType.INFINISPAN_EMBEDDED)
+                .build();
+
+        final List<Field> fields = List.of(OracleConnectorConfig.LOG_MINING_BUFFER_INFINISPAN_CACHE_SCHEMA_CHANGES,
+                OracleConnectorConfig.LOG_MINING_BUFFER_EHCACHE_SCHEMA_CHANGES_CONFIG);
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isTrue();
+        assertThat(logInterceptor.containsWarnMessage("schema changes cache has been removed")).isFalse();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2935")
+    public void shouldCompressTheLogMiningBufferWithLz4ByDefault() {
+        final OracleConnectorConfig connectorConfig = new OracleConnectorConfig(logMinerConfig("logminer").build());
+        assertThat(connectorConfig.getLogMiningBufferCompression()).isEqualTo(OracleConnectorConfig.LogMiningBufferCompression.LZ4);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2935")
+    public void shouldUseConfiguredLogMiningBufferCompression() {
+        final Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_COMPRESSION, "none")
+                .build();
+
+        final List<Field> fields = List.of(OracleConnectorConfig.LOG_MINING_BUFFER_COMPRESSION);
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isTrue();
+        assertThat(new OracleConnectorConfig(config).getLogMiningBufferCompression()).isEqualTo(OracleConnectorConfig.LogMiningBufferCompression.NONE);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2935")
+    public void shouldFailValidationWhenLogMiningBufferCompressionIsNotKnown() {
+        final Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_COMPRESSION, "true")
+                .build();
+
+        final List<Field> fields = List.of(OracleConnectorConfig.LOG_MINING_BUFFER_COMPRESSION);
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isFalse();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2935")
+    public void shouldFailValidationWhenLogMiningBufferGrowthMaxIsBelowTheMinimum() {
+        final List<Field> fields = List.of(OracleConnectorConfig.LOG_MINING_BUFFER_GROWTH_MAX);
+
+        Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_GROWTH_MAX, OracleConnectorConfig.MIN_LOG_MINING_BUFFER_GROWTH_MAX - 1)
+                .build();
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isFalse();
+
+        config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_BUFFER_GROWTH_MAX, OracleConnectorConfig.MIN_LOG_MINING_BUFFER_GROWTH_MAX)
+                .build();
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isTrue();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2634")
+    @SuppressWarnings("deprecation")
+    public void shouldWarnButPassValidationWhenRemovedIncludeInternalEventsOptionIsSet() {
+        final LogInterceptor logInterceptor = new LogInterceptor(OracleConnectorConfig.class);
+        final Configuration config = logMinerConfig("logminer")
+                .with(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS_REMOVED, false)
+                .build();
+
+        final List<Field> fields = List.of(OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS_REMOVED);
+        assertThat(config.validateAndRecord(fields, LOGGER::error)).isTrue();
+        assertThat(logInterceptor.containsWarnMessage("The 'log.mining.include.internal.events' option is no longer used")).isTrue();
+        // The option has no effect, INTERNAL events are mined
+        assertThat(new OracleConnectorConfig(config).isLogMiningIncludeInternalEvents()).isTrue();
     }
 
     private static Configuration.Builder logMinerConfig(String adapter) {

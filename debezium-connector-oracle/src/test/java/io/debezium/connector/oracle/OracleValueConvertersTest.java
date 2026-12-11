@@ -5,6 +5,9 @@
  */
 package io.debezium.connector.oracle;
 
+import static io.debezium.connector.oracle.util.OracleZeroDates.ZERO_DATE_BYTES;
+import static io.debezium.connector.oracle.util.OracleZeroDates.ZERO_TIMESTAMP_BYTES;
+import static io.debezium.connector.oracle.util.OracleZeroDates.ZERO_TIMESTAMP_TZ_BYTES;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.sql.Types;
@@ -22,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import io.debezium.config.Configuration;
+import io.debezium.connector.oracle.jdbc.OracleDatabaseSettings;
 import io.debezium.connector.oracle.util.TestHelper;
 import io.debezium.doc.FixFor;
 import io.debezium.jdbc.TemporalPrecisionMode;
@@ -37,6 +41,7 @@ import oracle.sql.DATE;
 import oracle.sql.INTERVALDS;
 import oracle.sql.INTERVALYM;
 import oracle.sql.TIMESTAMP;
+import oracle.sql.TIMESTAMPLTZ;
 import oracle.sql.TIMESTAMPTZ;
 
 /**
@@ -50,32 +55,38 @@ public class OracleValueConvertersTest {
     private OracleValueConverters convertersUtf8;
     private OracleValueConverters convertersLatin1;
     private OracleValueConverters convertersStructured;
+    private OracleValueConverters convertersIntervalString;
 
     @BeforeEach
     void setUp() {
         final Configuration configuration = TestHelper.defaultConfig().build();
         final OracleConnectorConfig connectorConfig = new OracleConnectorConfig(configuration);
 
+        // The value converters only use the connection to convert timestamps
+        final OracleConnection connection = Mockito.mock(OracleConnection.class);
+
         // Converter with AL32UTF8 database charset (common case)
-        final OracleConnection utf8Connection = Mockito.mock(OracleConnection.class);
-        Mockito.when(utf8Connection.getNationalCharacterSet()).thenReturn(CharacterSet.make(CharacterSet.AL16UTF16_CHARSET));
-        Mockito.when(utf8Connection.getDatabaseCharacterSet()).thenReturn(CharacterSet.make(CharacterSet.AL32UTF8_CHARSET));
-        convertersUtf8 = connectorConfig.getAdapter().getValueConverter(connectorConfig, utf8Connection);
+        final OracleDatabaseSettings utf8Settings = settings(CharacterSet.AL32UTF8_CHARSET);
+        convertersUtf8 = connectorConfig.getAdapter().getValueConverter(connectorConfig, connection, utf8Settings);
 
         // Converter with WE8ISO8859P1 (Latin-1) database charset
-        final OracleConnection latin1Connection = Mockito.mock(OracleConnection.class);
-        Mockito.when(latin1Connection.getNationalCharacterSet()).thenReturn(CharacterSet.make(CharacterSet.AL16UTF16_CHARSET));
-        Mockito.when(latin1Connection.getDatabaseCharacterSet()).thenReturn(CharacterSet.make(CharacterSet.WE8ISO8859P1_CHARSET));
-        convertersLatin1 = connectorConfig.getAdapter().getValueConverter(connectorConfig, latin1Connection);
+        convertersLatin1 = connectorConfig.getAdapter().getValueConverter(connectorConfig, connection, settings(CharacterSet.WE8ISO8859P1_CHARSET));
 
         final Configuration structuredConfiguration = TestHelper.defaultConfig()
                 .with(OracleConnectorConfig.TIME_PRECISION_MODE, TemporalPrecisionMode.STRUCTURED)
                 .build();
         final OracleConnectorConfig structuredConnectorConfig = new OracleConnectorConfig(structuredConfiguration);
-        final OracleConnection structuredConnection = Mockito.mock(OracleConnection.class);
-        Mockito.when(structuredConnection.getNationalCharacterSet()).thenReturn(CharacterSet.make(CharacterSet.AL16UTF16_CHARSET));
-        Mockito.when(structuredConnection.getDatabaseCharacterSet()).thenReturn(CharacterSet.make(CharacterSet.AL32UTF8_CHARSET));
-        convertersStructured = structuredConnectorConfig.getAdapter().getValueConverter(structuredConnectorConfig, structuredConnection);
+        convertersStructured = structuredConnectorConfig.getAdapter().getValueConverter(structuredConnectorConfig, connection, utf8Settings);
+
+        final Configuration intervalStringConfiguration = TestHelper.defaultConfig()
+                .with(OracleConnectorConfig.INTERVAL_HANDLING_MODE, OracleConnectorConfig.IntervalHandlingMode.STRING.getValue())
+                .build();
+        final OracleConnectorConfig intervalStringConnectorConfig = new OracleConnectorConfig(intervalStringConfiguration);
+        convertersIntervalString = intervalStringConnectorConfig.getAdapter().getValueConverter(intervalStringConnectorConfig, connection, utf8Settings);
+    }
+
+    private static OracleDatabaseSettings settings(int databaseCharacterSet) {
+        return new OracleDatabaseSettings(CharacterSet.make(databaseCharacterSet), CharacterSet.make(CharacterSet.AL16UTF16_CHARSET), false, false);
     }
 
     @Test
@@ -209,6 +220,97 @@ public class OracleValueConvertersTest {
     }
 
     @Test
+    @FixFor("debezium/dbz#3055")
+    public void shouldConvertZeroDateToNullForOptionalColumn() {
+        final Column column = dateColumn();
+        final Field field = adaptiveFieldFor(column);
+
+        assertThat(convertersUtf8.converter(column, field).convert(new DATE(ZERO_DATE_BYTES))).isNull();
+        assertThat(convertersUtf8.converter(column, field).convert("HEXTORAW('64640000010101')")).isNull();
+        assertThat(convertersUtf8.converter(column, field).convert("TO_DATE('0000-00-00 00:00:00', 'YYYY-MM-DD HH24:MI:SS')")).isNull();
+
+        final Column tsColumn = timestampColumn(true);
+        final Field tsField = adaptiveFieldFor(tsColumn);
+        assertThat(convertersUtf8.converter(tsColumn, tsField).convert(new TIMESTAMP(ZERO_TIMESTAMP_BYTES))).isNull();
+        assertThat(convertersUtf8.converter(tsColumn, tsField).convert("HEXTORAW('6464000001010100000000')")).isNull();
+        assertThat(convertersUtf8.converter(tsColumn, tsField).convert("TO_TIMESTAMP('0000-00-00 00:00:00.000000')")).isNull();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3055")
+    public void shouldConvertZeroDateToDefaultForRequiredColumnWithDefault() {
+        final Column column = requiredDateColumn();
+        final long defaultValue = LocalDateTime.of(2000, 1, 1, 0, 0).toInstant(ZoneOffset.UTC).toEpochMilli();
+        final Field field = new Field(column.name(), 0, convertersUtf8.schemaBuilder(column).defaultValue(defaultValue).build());
+
+        assertThat(convertersUtf8.converter(column, field).convert(new DATE(ZERO_DATE_BYTES))).isEqualTo(defaultValue);
+        assertThat(convertersUtf8.converter(column, field).convert("TO_DATE('0000-00-00 00:00:00', 'YYYY-MM-DD HH24:MI:SS')"))
+                .isEqualTo(defaultValue);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3055")
+    public void shouldConvertZeroDateToEpochForRequiredColumnWithoutDefault() {
+        final Column column = requiredDateColumn();
+        final Field field = new Field(column.name(), 0, convertersUtf8.schemaBuilder(column).build());
+
+        assertThat(convertersUtf8.converter(column, field).convert(new DATE(ZERO_DATE_BYTES))).isEqualTo(0L);
+        assertThat(convertersUtf8.converter(column, field).convert("HEXTORAW('64640000010101')")).isEqualTo(0L);
+        assertThat(convertersUtf8.converter(column, field).convert("TO_DATE('0000-00-00 00:00:00', 'YYYY-MM-DD HH24:MI:SS')")).isEqualTo(0L);
+
+        final Column tsColumn = timestampColumn(false);
+        final Field tsField = new Field(tsColumn.name(), 0, convertersUtf8.schemaBuilder(tsColumn).build());
+        assertThat(convertersUtf8.converter(tsColumn, tsField).convert(new TIMESTAMP(ZERO_TIMESTAMP_BYTES))).isEqualTo(0L);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3055")
+    public void shouldConvertZeroDateWithTimeZoneToNullForOptionalColumn() {
+        final Column tstzColumn = timestampWithTimeZoneColumn(OracleTypes.TIMESTAMPTZ, "TIMESTAMP(6) WITH TIME ZONE", true);
+        final Field tstzField = adaptiveFieldFor(tstzColumn);
+        assertThat(convertersUtf8.converter(tstzColumn, tstzField).convert(new TIMESTAMPTZ(ZERO_TIMESTAMP_TZ_BYTES))).isNull();
+        assertThat(convertersUtf8.converter(tstzColumn, tstzField).convert("HEXTORAW('6464000001010100000000143c')")).isNull();
+        assertThat(convertersUtf8.converter(tstzColumn, tstzField).convert("TO_TIMESTAMP_TZ('0000-00-00 00:00:00.000000000 +00:00 AD')")).isNull();
+
+        final Column tsltzColumn = timestampWithTimeZoneColumn(OracleTypes.TIMESTAMPLTZ, "TIMESTAMP(6) WITH LOCAL TIME ZONE", true);
+        final Field tsltzField = adaptiveFieldFor(tsltzColumn);
+        assertThat(convertersUtf8.converter(tsltzColumn, tsltzField).convert(new TIMESTAMPLTZ(ZERO_TIMESTAMP_BYTES))).isNull();
+        assertThat(convertersUtf8.converter(tsltzColumn, tsltzField).convert("TO_TIMESTAMP_TZ('0000-00-00 00:00:00.000000000 +00:00 AD')")).isNull();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3055")
+    public void shouldConvertZeroDateWithTimeZoneToEpochForRequiredColumnWithoutDefault() {
+        final Column tstzColumn = timestampWithTimeZoneColumn(OracleTypes.TIMESTAMPTZ, "TIMESTAMP(6) WITH TIME ZONE", false);
+        final Field tstzField = new Field(tstzColumn.name(), 0, convertersUtf8.schemaBuilder(tstzColumn).build());
+        assertThat(convertersUtf8.converter(tstzColumn, tstzField).convert(new TIMESTAMPTZ(ZERO_TIMESTAMP_TZ_BYTES))).isEqualTo("1970-01-01T00:00:00Z");
+        assertThat(convertersUtf8.converter(tstzColumn, tstzField).convert("TO_TIMESTAMP_TZ('0000-00-00 00:00:00.000000000 +00:00 AD')"))
+                .isEqualTo("1970-01-01T00:00:00Z");
+
+        final Column tsltzColumn = timestampWithTimeZoneColumn(OracleTypes.TIMESTAMPLTZ, "TIMESTAMP(6) WITH LOCAL TIME ZONE", false);
+        final Field tsltzField = new Field(tsltzColumn.name(), 0, convertersUtf8.schemaBuilder(tsltzColumn).build());
+        assertThat(convertersUtf8.converter(tsltzColumn, tsltzField).convert(new TIMESTAMPLTZ(ZERO_TIMESTAMP_BYTES))).isEqualTo("1970-01-01T00:00:00Z");
+
+        // A zero year with a valid month and day is not a zero date
+        assertThat(convertersUtf8.converter(tstzColumn, tstzField).convert("TO_TIMESTAMP_TZ('0001-01-02 00:00:00.000000000 +00:00 BC')"))
+                .isEqualTo("0000-01-02T00:00:00.000000Z");
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3055")
+    public void shouldStillConvertZeroYearWithValidMonthAndDay() throws Exception {
+        final Column column = dateColumn();
+        final Field field = adaptiveFieldFor(column);
+
+        // Oracle year 1 BC is ISO proleptic year 0; only a zero month or day denotes a zero date
+        final LocalDateTime oneBc = LocalDateTime.of(0, 1, 2, 0, 0);
+        assertThat(convertersUtf8.converter(column, field).convert(new DATE(oneBc)))
+                .isEqualTo(oneBc.toInstant(ZoneOffset.UTC).toEpochMilli());
+        assertThat(convertersUtf8.converter(column, field).convert("TO_DATE('0000-01-02 00:00:00', 'YYYY-MM-DD HH24:MI:SS')"))
+                .isEqualTo(oneBc.toInstant(ZoneOffset.UTC).toEpochMilli());
+    }
+
+    @Test
     @FixFor("debezium/dbz#1286")
     public void shouldConvertBcTimestampWithTimeZonePreservingEra() throws Exception {
         final Column column = Column.editor()
@@ -338,6 +440,35 @@ public class OracleValueConvertersTest {
         assertThat(daySecond.getInt32(StructuredTemporal.NANOS_FIELD)).isEqualTo(-999_999_999);
     }
 
+    @Test
+    @FixFor("debezium/dbz#2945")
+    public void shouldScaleIntervalDaySecondFractionAsMicrosecondsInNumericMode() {
+        final Column column = intervalDaySecondColumn(9);
+        final Field field = adaptiveFieldFor(column);
+
+        assertThat(convertersUtf8.converter(column, field).convert(new INTERVALDS("0 00:00:00.123456789"))).isEqualTo(123_456L);
+        assertThat(convertersUtf8.converter(column, field).convert(new INTERVALDS("0 00:00:00.123456"))).isEqualTo(123_456L);
+        assertThat(convertersUtf8.converter(column, field).convert(new INTERVALDS("0 00:00:00.000000999"))).isEqualTo(0L);
+        assertThat(convertersUtf8.converter(column, field).convert(new INTERVALDS("111 10:09:08.555444333"))).isEqualTo(9_626_948_555_444L);
+        assertThat(convertersUtf8.converter(column, field).convert(new INTERVALDS("-7 05:12:10.123456789"))).isEqualTo(-623_530_123_456L);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2945")
+    public void shouldPreserveIntervalDaySecondFractionInStringMode() {
+        final Column column = intervalDaySecondColumn(9);
+        final Field field = new Field(column.name(), 0, convertersIntervalString.schemaBuilder(column).optional().build());
+
+        assertThat(convertersIntervalString.converter(column, field).convert(new INTERVALDS("0 00:00:00.123456789")))
+                .isEqualTo("P0Y0M0DT0H0M0.123456789S");
+        assertThat(convertersIntervalString.converter(column, field).convert(new INTERVALDS("111 10:09:08.555444333")))
+                .isEqualTo("P0Y0M111DT10H9M8.555444333S");
+        assertThat(convertersIntervalString.converter(column, field).convert(new INTERVALDS("-7 05:12:10.0123")))
+                .isEqualTo("P0Y0M-7DT-5H-12M-10.0123S");
+        assertThat(convertersIntervalString.converter(column, field).convert(new INTERVALDS("0 00:00:00.0")))
+                .isEqualTo("P0Y0M0DT0H0M0S");
+    }
+
     private Field fieldFor(Column column) {
         final Schema schema = convertersStructured.schemaBuilder(column).optional().build();
         return new Field(column.name(), 0, schema);
@@ -348,6 +479,16 @@ public class OracleValueConvertersTest {
         return new Field(column.name(), 0, schema);
     }
 
+    private static Column intervalDaySecondColumn(int scale) {
+        return Column.editor()
+                .name("DTS")
+                .type("INTERVAL DAY TO SECOND")
+                .jdbcType(OracleTypes.INTERVALDS)
+                .scale(scale)
+                .optional(true)
+                .create();
+    }
+
     private static Column dateColumn() {
         return Column.editor()
                 .name("VAL_DATE")
@@ -355,6 +496,36 @@ public class OracleValueConvertersTest {
                 .jdbcType(Types.TIMESTAMP)
                 .scale(0)
                 .optional(true)
+                .create();
+    }
+
+    private static Column requiredDateColumn() {
+        return Column.editor()
+                .name("VAL_DATE")
+                .type("DATE")
+                .jdbcType(Types.TIMESTAMP)
+                .scale(0)
+                .optional(false)
+                .create();
+    }
+
+    private static Column timestampWithTimeZoneColumn(int jdbcType, String typeName, boolean optional) {
+        return Column.editor()
+                .name("TSTZ")
+                .type(typeName)
+                .jdbcType(jdbcType)
+                .scale(6)
+                .optional(optional)
+                .create();
+    }
+
+    private static Column timestampColumn(boolean optional) {
+        return Column.editor()
+                .name("TS")
+                .type("TIMESTAMP")
+                .jdbcType(Types.TIMESTAMP)
+                .scale(6)
+                .optional(optional)
                 .create();
     }
 

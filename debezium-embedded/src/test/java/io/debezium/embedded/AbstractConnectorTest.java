@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -20,6 +21,7 @@ import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -28,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
@@ -92,7 +95,7 @@ import io.debezium.util.Testing;
  */
 public abstract class AbstractConnectorTest implements Testing {
 
-    protected static final Path OFFSET_STORE_PATH = Testing.Files.createTestingPath("file-connector-offsets.txt").toAbsolutePath();
+    protected Path OFFSET_STORE_PATH = Testing.Files.createTestingPath("file-connector-offsets.txt").toAbsolutePath();
     private static final String TEST_PROPERTY_PREFIX = "debezium.test.";
 
     private ExecutorService executor;
@@ -102,6 +105,8 @@ public abstract class AbstractConnectorTest implements Testing {
     protected long pollTimeoutInMs = TimeUnit.SECONDS.toMillis(10);
     protected final Logger logger = LoggerFactory.getLogger(getClass());
     protected final AtomicBoolean isEngineRunning = new AtomicBoolean(false);
+    private final AtomicBoolean stopRequestedByConsumer = new AtomicBoolean(false);
+    private final AtomicReference<Throwable> lastEngineFailure = new AtomicReference<>();
     private CountDownLatch latch;
     private JsonConverter keyJsonConverter = new JsonConverter();
     private JsonConverter valueJsonConverter = new JsonConverter();
@@ -120,9 +125,97 @@ public abstract class AbstractConnectorTest implements Testing {
      */
     protected abstract DebeziumEngine.Builder<SourceRecord> createEngineBuilder();
 
+    /**
+     * Minimum time a connector's streaming must have been connected before the harness stops it, see
+     * {@link #awaitMinimumStreamingConnectedTime()}. Zero, the default, disables the guard.
+     */
+    private static final long STREAMING_MIN_CONNECTED_MS = Long.getLong(TEST_PROPERTY_PREFIX + "streaming.min.connected.ms", 0L);
+
+    private volatile Thread streamingConnectedWatcher;
+    private volatile long streamingConnectedSinceNanos = -1;
+
+    /**
+     * Records when the streaming {@code Connected} metric of the running connector turns true, by polling every
+     * streaming metrics MBean. Only runs when {@link #STREAMING_MIN_CONNECTED_MS} is set.
+     */
+    private void startStreamingConnectedWatcher() {
+        if (STREAMING_MIN_CONNECTED_MS <= 0) {
+            return;
+        }
+        final ObjectName streamingMetrics;
+        try {
+            streamingMetrics = new ObjectName("debezium.*:type=connector-metrics,context=streaming,*");
+        }
+        catch (JMException e) {
+            throw new IllegalStateException(e);
+        }
+        streamingConnectedSinceNanos = -1;
+        final var watcher = new Thread(() -> {
+            final var mbeanServer = ManagementFactory.getPlatformMBeanServer();
+            while (!Thread.currentThread().isInterrupted()) {
+                boolean connected = false;
+                try {
+                    for (ObjectName name : mbeanServer.queryNames(streamingMetrics, null)) {
+                        if (Boolean.TRUE.equals(mbeanServer.getAttribute(name, "Connected"))) {
+                            connected = true;
+                            break;
+                        }
+                    }
+                }
+                catch (JMException ignored) {
+                }
+                if (connected && streamingConnectedSinceNanos < 0) {
+                    streamingConnectedSinceNanos = System.nanoTime();
+                }
+                else if (!connected) {
+                    streamingConnectedSinceNanos = -1;
+                }
+                try {
+                    Thread.sleep(20);
+                }
+                catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }, "streaming-connected-watcher");
+        watcher.setDaemon(true);
+        watcher.start();
+        streamingConnectedWatcher = watcher;
+    }
+
+    private void stopStreamingConnectedWatcher() {
+        final var watcher = streamingConnectedWatcher;
+        streamingConnectedWatcher = null;
+        if (watcher != null) {
+            watcher.interrupt();
+        }
+    }
+
+    /**
+     * Delays the stop until streaming has been connected for at least {@link #STREAMING_MIN_CONNECTED_MS}. Oracle XStream
+     * restarts its capture right after every attach, and a detach during that restart can leave the next connector
+     * without data for 80 seconds.
+     */
+    private void awaitMinimumStreamingConnectedTime() {
+        final var since = streamingConnectedSinceNanos;
+        if (STREAMING_MIN_CONNECTED_MS <= 0 || streamingConnectedWatcher == null || since < 0) {
+            return;
+        }
+        final var remainingMs = STREAMING_MIN_CONNECTED_MS - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since);
+        if (remainingMs > 0) {
+            logger.info("Delaying the connector stop by {} ms, streaming has been connected for less than {} ms", remainingMs, STREAMING_MIN_CONNECTED_MS);
+            try {
+                Thread.sleep(remainingMs);
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     @BeforeEach
     public final void initializeConnectorTestFramework() {
-        LoggingContext.forConnector(getClass().getSimpleName(), "", "test");
+        LoggingContext.forConnector(getClass().getSimpleName(), getTestDatabaseName(), "test");
         keyJsonConverter = new JsonConverter();
         valueJsonConverter = new JsonConverter();
         keyJsonDeserializer = new JsonDeserializer();
@@ -135,7 +228,9 @@ public abstract class AbstractConnectorTest implements Testing {
         valueJsonDeserializer.configure(deserializerConfig.asMap(), false);
 
         resetBeforeEachTest();
+        lastEngineFailure.set(null);
         consumedLines = new ArrayBlockingQueue<>(getMaximumEnqueuedRecordCount());
+        OFFSET_STORE_PATH = getOffsetStorePath();
         Testing.Files.delete(OFFSET_STORE_PATH);
         OFFSET_STORE_PATH.getParent().toFile().mkdirs();
     }
@@ -155,12 +250,25 @@ public abstract class AbstractConnectorTest implements Testing {
      */
     public void stopConnector(BooleanConsumer callback) {
         try {
+            awaitMinimumStreamingConnectedTime();
+            stopStreamingConnectedWatcher();
             logger.info("Stopping the connector");
             // Try to stop the connector ...
             if (engine != null && isEngineRunning.get()) {
                 logger.info("Stopping the engine");
                 try {
-                    engine.close();
+                    // The stop-record exception already requests shutdown; closing an async engine again while stopping fails.
+                    if (!stopRequestedByConsumer.get()) {
+                        try {
+                            engine.close();
+                        }
+                        catch (IllegalStateException e) {
+                            // The consumer may request shutdown after the check above, concurrently with close().
+                            if (!stopRequestedByConsumer.get()) {
+                                throw e;
+                            }
+                        }
+                    }
                     // Oracle connector needs longer time to complete shutdown
                     Awaitility.await().atMost(60, TimeUnit.SECONDS).until(() -> !isEngineRunning.get());
                 }
@@ -237,6 +345,18 @@ public abstract class AbstractConnectorTest implements Testing {
      */
     protected int getMaximumEnqueuedRecordCount() {
         return 100;
+    }
+
+    /**
+     * Returns the error with which the engine most recently completed during the current test, if any.
+     * <p>
+     * The error is cleared before each test, so it can be inspected by test fixtures after a test
+     * failed to determine whether the connector stopped due to a specific error.
+     *
+     * @return the most recent engine failure during the current test, or empty if the engine has not failed
+     */
+    public Optional<Throwable> getLastEngineFailure() {
+        return Optional.ofNullable(lastEngineFailure.get());
     }
 
     /**
@@ -422,6 +542,7 @@ public abstract class AbstractConnectorTest implements Testing {
                 .with(EmbeddedEngineConfig.OFFSET_FLUSH_INTERVAL_MS, 0)
                 .build();
         latch = new CountDownLatch(1);
+        stopRequestedByConsumer.set(false);
         DebeziumEngine.CompletionCallback wrapperCallback = (success, msg, error) -> {
             try {
                 if (callback != null) {
@@ -429,8 +550,11 @@ public abstract class AbstractConnectorTest implements Testing {
                 }
             }
             finally {
+                if (!success && error != null) {
+                    lastEngineFailure.set(error);
+                }
                 if (!success) {
-                    // we only unblock if there was an error; in all other cases we're unblocking when a task has been started
+                    // we only unblock if there was an error; in all other cases we're unblocking when tasks polling has started
                     latch.countDown();
                 }
             }
@@ -440,9 +564,16 @@ public abstract class AbstractConnectorTest implements Testing {
         DebeziumEngine.ConnectorCallback wrapperConnectorCallback = new DebeziumEngine.ConnectorCallback() {
             @Override
             public void taskStarted() {
-                // if this is called, it means a task has been started successfully so we can continue
                 if (connectorCallback != null) {
                     connectorCallback.taskStarted();
+                }
+            }
+
+            @Override
+            public void pollingStarted() {
+                // all tasks have started and the engine can be stopped, so we can continue
+                if (connectorCallback != null) {
+                    connectorCallback.pollingStarted();
                 }
                 latch.countDown();
             }
@@ -476,9 +607,10 @@ public abstract class AbstractConnectorTest implements Testing {
         assertThat(executor).isNull();
         executor = Executors.newFixedThreadPool(1);
         executor.execute(() -> {
-            LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+            LoggingContext.forConnector(getClass().getSimpleName(), getTestDatabaseName(), "engine");
             engine.run();
         });
+        startStreamingConnectedWatcher();
         try {
             if (!latch.await(5, TimeUnit.MINUTES)) {
                 // maybe it takes more time to start up, so just log a warning and continue
@@ -495,6 +627,7 @@ public abstract class AbstractConnectorTest implements Testing {
     protected Consumer<SourceRecord> getConsumer(Predicate<SourceRecord> isStopRecord, Consumer<SourceRecord> recordArrivedListener, boolean ignoreRecordsAfterStop) {
         return (record) -> {
             if (isStopRecord != null && isStopRecord.test(record)) {
+                stopRequestedByConsumer.set(true);
                 logger.error("Stopping connector after record as requested");
                 throw new ConnectException("Stopping connector after record as requested");
             }
@@ -586,11 +719,41 @@ public abstract class AbstractConnectorTest implements Testing {
                                       BiFunction<Integer, SourceRecord, String> logMessage, int breakAfterNulls,
                                       Consumer<SourceRecord> recordConsumer, boolean assertRecords)
             throws InterruptedException {
+        return consumeRecordsUntil(condition, logMessage, breakAfterNulls, recordConsumer, assertRecords, null);
+    }
+
+    /**
+     * Try to consume the records from the connector, until a condition is satisfied or the maximum wait time has elapsed.
+     * Unlike {@link #consumeRecordsUntil(BiPredicate, BiFunction, int, Consumer, boolean)}, consuming also stops once
+     * {@code maxWait} has passed, even if records such as heartbeats keep arriving.
+     *
+     * @param condition the condition that decides that consuming has finished
+     * @param logMessage diagnostic message printed
+     * @param breakAfterNulls the number of allowed runs when no records are received
+     * @param recordConsumer the function that should be called with each consumed record
+     * @param assertRecords true if records serialization should be verified
+     * @param maxWait the maximum time to consume records; null means no limit
+     * @return the actual number of records that were consumed
+     * @throws InterruptedException if the thread was interrupted while waiting for a record to be returned
+     */
+    protected int consumeRecordsUntil(BiPredicate<Integer, SourceRecord> condition,
+                                      BiFunction<Integer, SourceRecord, String> logMessage, int breakAfterNulls,
+                                      Consumer<SourceRecord> recordConsumer, boolean assertRecords, Duration maxWait)
+            throws InterruptedException {
+        final long startTime = System.nanoTime();
         int recordsConsumed = 0;
         int nullReturn = 0;
         boolean isLastRecord = false;
         while (!isLastRecord) {
-            SourceRecord record = consumedLines.poll(pollTimeoutInMs, TimeUnit.MILLISECONDS);
+            long pollTimeout = pollTimeoutInMs;
+            if (maxWait != null) {
+                final long remainingMs = maxWait.minusNanos(System.nanoTime() - startTime).toMillis();
+                if (remainingMs <= 0) {
+                    break;
+                }
+                pollTimeout = Math.min(pollTimeout, remainingMs);
+            }
+            SourceRecord record = consumedLines.poll(pollTimeout, TimeUnit.MILLISECONDS);
             if (record != null) {
                 nullReturn = 0;
                 ++recordsConsumed;
@@ -723,13 +886,28 @@ public abstract class AbstractConnectorTest implements Testing {
      * @throws InterruptedException if the thread was interrupted while waiting for a record to be returned
      */
     protected SourceRecords consumeRecordsByTopicUntil(BiPredicate<Integer, SourceRecord> condition) throws InterruptedException {
+        return consumeRecordsByTopicUntil(condition, null);
+    }
+
+    /**
+     * Try to consume and capture records until a condition is satisfied or the maximum wait time has elapsed.
+     * Use this instead of {@link #consumeRecordsByTopicUntil(BiPredicate)} when records such as heartbeats may keep
+     * arriving while the expected record never does.
+     *
+     * @param condition condition that must be satisfied to terminate reading
+     * @param maxWait the maximum time to consume records; null means no limit
+     * @return the collector into which the records were captured; never null
+     * @throws InterruptedException if the thread was interrupted while waiting for a record to be returned
+     */
+    protected SourceRecords consumeRecordsByTopicUntil(BiPredicate<Integer, SourceRecord> condition, Duration maxWait) throws InterruptedException {
         SourceRecords records = new SourceRecords();
         consumeRecordsUntil(
                 condition,
                 (recordsConsumed, record) -> "Consumed " + (condition.test(recordsConsumed, record) ? "last " : "") + "record " + recordsConsumed,
                 waitTimeForRecordsAfterNulls(),
                 records::add,
-                true);
+                true,
+                maxWait);
         return records;
     }
 
@@ -1392,10 +1570,14 @@ public abstract class AbstractConnectorTest implements Testing {
     }
 
     public static void waitForStreamingRunning(String connector, String server, String contextName, String task) {
+        waitForStreamingRunning(connector, server, contextName, task, Duration.ofSeconds(waitTimeForRecords() * 30L));
+    }
+
+    public static void waitForStreamingRunning(String connector, String server, String contextName, String task, Duration timeout) {
         Awaitility.await()
                 .alias("Streaming was not started on time")
                 .pollInterval(100, TimeUnit.MILLISECONDS)
-                .atMost(waitTimeForRecords() * 30L, TimeUnit.SECONDS)
+                .atMost(timeout)
                 .ignoreException(InstanceNotFoundException.class)
                 .until(() -> isStreamingRunning(connector, server, contextName, task));
     }
@@ -1462,4 +1644,13 @@ public abstract class AbstractConnectorTest implements Testing {
     protected static String getStreamingNamespace() {
         return MetricsHelper.getStreamingNamespace();
     }
+
+    public String getTestDatabaseName() {
+        return "";
+    }
+
+    protected Path getOffsetStorePath() {
+        return Testing.Files.createTestingPath("file-connector-offsets.txt").toAbsolutePath();
+    }
+
 }

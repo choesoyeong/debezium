@@ -8,6 +8,7 @@ package io.debezium.connector.oracle.logminer;
 import static io.debezium.config.CommonConnectorConfig.SIGNAL_DATA_COLLECTION;
 import static io.debezium.connector.oracle.OracleConnectorConfig.LOB_ENABLED;
 import static io.debezium.connector.oracle.OracleConnectorConfig.LOG_MINING_BUFFER_TYPE;
+import static io.debezium.connector.oracle.OracleConnectorConfig.LOG_MINING_INCLUDE_INTERNAL_EVENTS;
 import static io.debezium.connector.oracle.OracleConnectorConfig.LOG_MINING_QUERY_FILTER_MODE;
 import static io.debezium.connector.oracle.OracleConnectorConfig.LOG_MINING_USERNAME_EXCLUDE_LIST;
 import static io.debezium.connector.oracle.OracleConnectorConfig.LOG_MINING_USERNAME_INCLUDE_LIST;
@@ -37,6 +38,7 @@ import io.debezium.config.Configuration;
 import io.debezium.config.Field;
 import io.debezium.connector.oracle.OracleConnectorConfig;
 import io.debezium.connector.oracle.OracleConnectorConfig.LogMiningQueryFilterMode;
+import io.debezium.connector.oracle.OracleConnectorConfig.LogMiningStrategy;
 import io.debezium.connector.oracle.junit.SkipWhenAdapterNameIsNot;
 import io.debezium.connector.oracle.logminer.buffered.BufferedLogMinerQueryBuilder;
 import io.debezium.connector.oracle.util.TestHelper;
@@ -86,6 +88,20 @@ public class LogMinerQueryBuilderTest {
     public void testLogMinerQueryWithLobEnabled() {
         assertQuery(TestHelper.defaultConfig().with(LOB_ENABLED, true).build());
         assertQuery(TestHelper.defaultConfig().with(PDB_NAME, "").with(LOB_ENABLED, true).build());
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2666")
+    public void testLogMinerQueryWithInternalEventsIncluded() {
+        assertQuery(TestHelper.defaultConfig().with(LOG_MINING_INCLUDE_INTERNAL_EVENTS, true).build());
+        assertQuery(TestHelper.defaultConfig().with(PDB_NAME, "").with(LOG_MINING_INCLUDE_INTERNAL_EVENTS, true).build());
+    }
+
+    @Test
+    @FixFor("debezium/dbz#1960")
+    public void testLogMinerQueryWithLobEnabledAndInternalEventsIncluded() {
+        assertQuery(TestHelper.defaultConfig().with(LOB_ENABLED, true).with(LOG_MINING_INCLUDE_INTERNAL_EVENTS, true).build());
+        assertQuery(TestHelper.defaultConfig().with(PDB_NAME, "").with(LOB_ENABLED, true).with(LOG_MINING_INCLUDE_INTERNAL_EVENTS, true).build());
     }
 
     @Test
@@ -152,6 +168,91 @@ public class LogMinerQueryBuilderTest {
                 .with(OracleConnectorConfig.LOG_MINING_BUFFER_TRACK_CLIENT_ID, "false")
                 .with(OracleConnectorConfig.LOG_MINING_BUFFER_TRACK_START_TIMESTAMP, "false")
                 .with(OracleConnectorConfig.LOG_MINING_BUFFER_TRACK_COMMIT_TIMESTAMP, "false"));
+    }
+
+    @Test
+    @FixFor("dbz#2598")
+    public void testUnresolvedObjectsAreMinedWhenTheDictionaryCanDriftFromTheRedo() {
+        final String tables = "DEBEZIUM\\.T1,DEBEZIUM\\.T2";
+        final String unresolvedObjectClause = "TABLE_NAME LIKE 'OBJ#%'";
+
+        for (LogMiningQueryFilterMode mode : List.of(LogMiningQueryFilterMode.IN, LogMiningQueryFilterMode.REGEX)) {
+            // A dictionary built from a file is a point-in-time copy, so objects created or changed after
+            // the build are reported as OBJ#<id> and must still be returned to be resolved by object id.
+            final OracleConnectorConfig dictionaryFromFile = getBuilderForStrategy(mode, LogMiningStrategy.DICTIONARY_FROM_FILE)
+                    .with(TABLE_INCLUDE_LIST, tables)
+                    .build();
+            assertThat(new BufferedLogMinerQueryBuilder(dictionaryFromFile).getQuery()).contains(unresolvedObjectClause);
+            assertQuery(dictionaryFromFile);
+
+            // The online catalog always describes the redo being mined, so the rows are of no use.
+            final OracleConnectorConfig onlineCatalog = getBuilderForStrategy(mode, LogMiningStrategy.ONLINE_CATALOG)
+                    .with(TABLE_INCLUDE_LIST, tables)
+                    .build();
+            assertThat(new BufferedLogMinerQueryBuilder(onlineCatalog).getQuery()).doesNotContain(unresolvedObjectClause);
+            assertQuery(onlineCatalog);
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2991")
+    public void testInModeSchemaAndTableInClausesAreCorrelatedSubqueries() {
+        final OracleConnectorConfig config = getBuilderForMode(LogMiningQueryFilterMode.IN)
+                .with(SCHEMA_INCLUDE_LIST, "debezium")
+                .with(TABLE_INCLUDE_LIST, "debezium\\.t1,DEBEZIUM\\.T2")
+                .build();
+
+        assertThat(new BufferedLogMinerQueryBuilder(config).getQuery())
+                .contains("(SEG_OWNER IS NULL OR EXISTS (SELECT 1 FROM DUAL WHERE UPPER(SEG_OWNER) IN ('UNKNOWN','DEBEZIUM')))")
+                .contains("(TABLE_NAME IS NULL OR EXISTS (SELECT 1 FROM DUAL WHERE UPPER(SEG_OWNER || '.' || TABLE_NAME) IN ('DEBEZIUM.T1','DEBEZIUM.T2')))");
+        assertQuery(config);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2991")
+    public void testInModeExcludeListsAreCorrelatedSubqueries() {
+        final OracleConnectorConfig config = getBuilderForMode(LogMiningQueryFilterMode.IN)
+                .with(SCHEMA_EXCLUDE_LIST, "other")
+                .with(TABLE_EXCLUDE_LIST, "other\\.t1")
+                .build();
+
+        assertThat(new BufferedLogMinerQueryBuilder(config).getQuery())
+                .contains("EXISTS (SELECT 1 FROM DUAL WHERE UPPER(SEG_OWNER) NOT IN (")
+                .contains(
+                        "(TABLE_NAME IS NULL OR TABLE_NAME NOT LIKE 'MLOG$%' OR EXISTS (SELECT 1 FROM DUAL WHERE UPPER(SEG_OWNER || '.' || TABLE_NAME) NOT IN ('OTHER.T1')))");
+        assertQuery(config);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2991")
+    public void testInModeSignalTableStaysOutsideCorrelatedSubquery() {
+        final OracleConnectorConfig config = getBuilderForMode(LogMiningQueryFilterMode.IN)
+                .with(TABLE_INCLUDE_LIST, "DEBEZIUM\\.T1")
+                .with(SIGNAL_DATA_COLLECTION, TestHelper.getDatabaseName() + ".DEBEZIUM1.SIGNAL_TABLE")
+                .build();
+
+        assertThat(new BufferedLogMinerQueryBuilder(config).getQuery())
+                .contains(
+                        "UPPER(SEG_OWNER || '.' || TABLE_NAME) = 'DEBEZIUM1.SIGNAL_TABLE' OR EXISTS (SELECT 1 FROM DUAL WHERE UPPER(SEG_OWNER || '.' || TABLE_NAME) IN ('DEBEZIUM.T1'))");
+        assertQuery(config);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2991")
+    public void testRegexModeDoesNotUseCorrelatedSubqueries() {
+        final OracleConnectorConfig config = getBuilderForMode(LogMiningQueryFilterMode.REGEX)
+                .with(SCHEMA_INCLUDE_LIST, "DEBEZIUM")
+                .with(TABLE_INCLUDE_LIST, "DEBEZIUM\\.T1")
+                .build();
+
+        assertThat(new BufferedLogMinerQueryBuilder(config).getQuery()).doesNotContain("EXISTS (");
+        assertQuery(config);
+    }
+
+    private ConfigBuilder getBuilderForStrategy(LogMiningQueryFilterMode mode, LogMiningStrategy strategy) {
+        return getBuilderForMode(mode)
+                .with(OracleConnectorConfig.LOG_MINING_STRATEGY, strategy.getValue())
+                .with(OracleConnectorConfig.LOG_MINING_PATH_DICTIONARY, "/tmp/dictionary.dat");
     }
 
     private void testLogMinerQueryFilterMode(LogMiningQueryFilterMode mode) {
@@ -221,7 +322,9 @@ public class LogMinerQueryBuilderTest {
         final List<String> columns = new ArrayList<>();
         // Mandatory first
         columns.add("SCN");
-        columns.add("SQL_REDO");
+        columns.add(config.isLogMiningIncludeInternalEvents()
+                ? "CASE WHEN OPERATION_CODE IN (0, 118) THEN NULL ELSE SQL_REDO END SQL_REDO"
+                : "SQL_REDO");
         columns.add("OPERATION_CODE");
         columns.add("TIMESTAMP");
         columns.add("XID");
@@ -263,6 +366,7 @@ public class LogMinerQueryBuilderTest {
     }
 
     private String getBufferedQuery(OracleConnectorConfig config) {
+        final String internalEventsPredicate = " OR OPERATION_CODE IN (0, 118)";
         final String operationDdlPredicate = " OR (OPERATION_CODE = 5 AND INFO NOT LIKE 'INTERNAL DDL%')";
 
         String query = "SELECT " + buildSelectColumns(config) + "FROM V$LOGMNR_CONTENTS WHERE ";
@@ -281,6 +385,7 @@ public class LogMinerQueryBuilderTest {
 
         query += "(";
         query += "OPERATION_CODE IN (" + codes + ")";
+        query += config.isLogMiningIncludeInternalEvents() ? internalEventsPredicate : "";
         query += config.storeOnlyCapturedTables() ? operationDdlPredicate : "";
         query += ")";
 
@@ -368,7 +473,7 @@ public class LogMinerQueryBuilderTest {
                 // Exclusions are defined (either built-in or both built-in and provided
                 inClause = getIn(fieldName, getSchemaExcludes(excludeList, false), true, true);
             }
-            return " AND (" + fieldName + " IS NULL OR " + inClause + ")";
+            return " AND (" + fieldName + " IS NULL OR " + getExists(inClause) + ")";
         }
         else {
             // Regular Expressions
@@ -408,15 +513,15 @@ public class LogMinerQueryBuilderTest {
             final String signalDataClause = getSignalDataCollectionTableClause(config);
 
             String result = " AND (TABLE_NAME IS NULL OR ";
-            if (config.getLogMiningStrategy() == OracleConnectorConfig.LogMiningStrategy.HYBRID) {
-                result += "TABLE_NAME LIKE 'OBJ#% OR ";
+            if (config.getLogMiningStrategy().isDictionaryMismatchPossible()) {
+                result += "TABLE_NAME LIKE 'OBJ#%' OR ";
             }
 
             if (Strings.isNullOrEmpty(includeList)) {
                 result += "TABLE_NAME NOT LIKE 'MLOG$%' OR ";
             }
 
-            return result + signalDataClause + inClause + ")";
+            return result + signalDataClause + getExists(inClause) + ")";
         }
         else {
             // Regular Expressions
@@ -430,7 +535,7 @@ public class LogMinerQueryBuilderTest {
             final String signalDataClause = getSignalDataCollectionTableClause(config);
 
             String result = " AND (TABLE_NAME IS NULL OR ";
-            if (config.getLogMiningStrategy() == OracleConnectorConfig.LogMiningStrategy.HYBRID) {
+            if (config.getLogMiningStrategy().isDictionaryMismatchPossible()) {
                 result += "TABLE_NAME LIKE 'OBJ#%' OR ";
             }
 
@@ -478,6 +583,10 @@ public class LogMinerQueryBuilderTest {
         return "";
     }
 
+    private String getExists(String predicate) {
+        return "EXISTS (SELECT 1 FROM DUAL WHERE " + predicate + ")";
+    }
+
     private String getIn(String columnName, Collection<String> values, boolean negated, boolean caseInsensitive) {
         final StringBuilder predicate = new StringBuilder();
 
@@ -504,7 +613,7 @@ public class LogMinerQueryBuilderTest {
 
             for (Iterator<?> iterator = subList.iterator(); iterator.hasNext();) {
                 final Object value = iterator.next();
-                predicate.append("'").append(value).append("'");
+                predicate.append("'").append(caseInsensitive ? value.toString().toUpperCase() : value).append("'");
                 if (iterator.hasNext()) {
                     predicate.append(",");
                 }

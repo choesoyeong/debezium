@@ -36,7 +36,9 @@ import org.apache.kafka.connect.data.SchemaBuilder;
 
 import io.debezium.DebeziumException;
 import io.debezium.config.CommonConnectorConfig.BinaryHandlingMode;
+import io.debezium.connector.oracle.jdbc.OracleDatabaseSettings;
 import io.debezium.connector.oracle.logminer.UnistrHelper;
+import io.debezium.connector.oracle.util.OracleZeroDates;
 import io.debezium.connector.oracle.util.TimestampUtils;
 import io.debezium.data.Json;
 import io.debezium.data.SpecialValueDecimal;
@@ -115,18 +117,36 @@ public class OracleValueConverters extends JdbcValueConverters {
     private final OracleConnectorConfig.IntervalHandlingMode intervalHandlingMode;
     private final byte[] unavailableValuePlaceholderBinary;
     private final String unavailableValuePlaceholderString;
-    private final CharacterSet nationalCharacterSet;
-    private final CharacterSet databaseCharacterSet;
+    private final OracleDatabaseSettings databaseSettings;
 
-    public OracleValueConverters(OracleConnectorConfig config, OracleConnection connection) {
+    public OracleValueConverters(OracleConnectorConfig config, OracleConnection connection, OracleDatabaseSettings databaseSettings) {
         super(config.getDecimalMode(), config.getTemporalPrecisionMode(), ZoneOffset.UTC, null, null, config.binaryHandlingMode());
         this.connection = connection;
         this.legacyDecimalModeStrategy = config.isUsingLegacyDecimalHandlingStrategy();
         this.intervalHandlingMode = config.getIntervalHandlingMode();
         this.unavailableValuePlaceholderBinary = config.getUnavailableValuePlaceholder();
         this.unavailableValuePlaceholderString = new String(config.getUnavailableValuePlaceholder());
-        this.nationalCharacterSet = connection.getNationalCharacterSet();
-        this.databaseCharacterSet = connection.getDatabaseCharacterSet();
+        this.databaseSettings = databaseSettings;
+    }
+
+    public OracleDatabaseSettings getDatabaseSettings() {
+        return databaseSettings;
+    }
+
+    public CharacterSet getDatabaseCharacterSet() {
+        return databaseSettings.databaseCharacterSet();
+    }
+
+    public CharacterSet getNationalCharacterSet() {
+        return databaseSettings.nationalCharacterSet();
+    }
+
+    public boolean isExtendedStringsSupported() {
+        return databaseSettings.extendedStringsSupported();
+    }
+
+    public boolean isCharLengthSemantics() {
+        return databaseSettings.charLengthSemantics();
     }
 
     public byte[] getUnavailableValuePlaceholderBinary() {
@@ -442,6 +462,10 @@ public class OracleValueConverters extends JdbcValueConverters {
 
                 data = stringData;
             }
+            else if (data instanceof byte[] jsonData) {
+                // An out-of-line value, written through a LOB locator in its binary form
+                return jsonFactory.createJsonBinaryValue(ByteBuffer.wrap(jsonData)).asJsonObject().toString();
+            }
         }
         catch (SQLException e) {
             throw new DebeziumException("Couldn't convert value for json column " + column.name(), e);
@@ -678,6 +702,9 @@ public class OracleValueConverters extends JdbcValueConverters {
     }
 
     protected Object fromOracleTimeClasses(Column column, Object data) {
+        // A zero date has no java.time representation; treat it as an absent value so that the
+        // null, column default or fallback rules of the conversion apply.
+        data = OracleZeroDates.nullIfZeroDate(data);
         try {
             // Conversions must use the java.time accessors; java.sql.Timestamp is bound to the hybrid
             // Julian/Gregorian calendar, which drops the era of BC values and day-shifts dates that
@@ -760,6 +787,9 @@ public class OracleValueConverters extends JdbcValueConverters {
 
     private Instant resolveTimestampStringAsInstant(String data) {
         if (isHexToRawFunctionCall(data)) {
+            if (OracleZeroDates.isZeroDateLiteral(data)) {
+                return null;
+            }
             return convertHexToRawFunctionToTimestamp(data).toInstant();
         }
         return TimestampUtils.convertTimestampNoZoneToInstant(data);
@@ -791,7 +821,11 @@ public class OracleValueConverters extends JdbcValueConverters {
     protected Object convertTimestampWithZone(Column column, Field fieldDefn, Object data) {
         if (data instanceof String) {
             String s = (String) data;
-            if (isHexToRawFunctionCall(s)) {
+            if (OracleZeroDates.isZeroDateLiteral(s)) {
+                // A zero date has no java.time representation; treat it as an absent value
+                data = null;
+            }
+            else if (isHexToRawFunctionCall(s)) {
                 data = convertHexToRawFunctionToTimestamp(s);
             }
             else {
@@ -953,18 +987,22 @@ public class OracleValueConverters extends JdbcValueConverters {
         final Matcher m = INTERVAL_DAY_SECOND_PATTERN.matcher(interval);
         if (m.matches()) {
             final int sign = "-".equals(m.group(1)) ? -1 : 1;
+            final int nanos = Integer.parseInt(Strings.pad(m.group(6), 9, '0'));
             if (intervalHandlingMode == OracleConnectorConfig.IntervalHandlingMode.STRING) {
-                double seconds = sign * ((double) (Integer.parseInt(m.group(5)))
-                        + (double) Integer.parseInt(Strings.pad(m.group(6), 6, '0')) / 1_000_000D);
+                BigDecimal seconds = BigDecimal.valueOf(Long.parseLong(m.group(5))).add(BigDecimal.valueOf(nanos, 9));
+                if (sign < 0) {
+                    seconds = seconds.negate();
+                }
                 r.deliver(Interval.toIsoString(
                         0,
                         0,
                         sign * Integer.valueOf(m.group(2)),
                         sign * Integer.valueOf(m.group(3)),
                         sign * Integer.valueOf(m.group(4)),
-                        BigDecimal.valueOf(seconds)));
+                        seconds));
             }
             else {
+                // The schema holds whole microseconds, so any sub-microsecond digits are truncated toward zero
                 r.deliver(MicroDuration.durationMicros(
                         0,
                         0,
@@ -972,7 +1010,7 @@ public class OracleValueConverters extends JdbcValueConverters {
                         sign * Integer.valueOf(m.group(3)),
                         sign * Integer.valueOf(m.group(4)),
                         sign * Integer.valueOf(m.group(5)),
-                        sign * Integer.valueOf(Strings.pad(m.group(6), 6, '0')),
+                        sign * (nanos / 1_000),
                         MicroDuration.DAYS_PER_MONTH_AVG));
             }
         }
@@ -1076,9 +1114,9 @@ public class OracleValueConverters extends JdbcValueConverters {
             switch (column.jdbcType()) {
                 case OracleTypes.NVARCHAR:
                 case OracleTypes.NCHAR:
-                    return new CHAR(convertHexToRawFunctionToByteArray(function), nationalCharacterSet).toString();
+                    return new CHAR(convertHexToRawFunctionToByteArray(function), getNationalCharacterSet()).toString();
                 default:
-                    return new CHAR(convertHexToRawFunctionToByteArray(function), databaseCharacterSet).toString();
+                    return new CHAR(convertHexToRawFunctionToByteArray(function), getDatabaseCharacterSet()).toString();
             }
         }
         catch (Exception e) {

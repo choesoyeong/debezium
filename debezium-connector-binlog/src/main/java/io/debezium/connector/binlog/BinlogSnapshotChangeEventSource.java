@@ -73,7 +73,7 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
         extends RelationalSnapshotChangeEventSource<P, O> {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(BinlogSnapshotChangeEventSource.class);
-    private static final Logger ROW_ESTIMATE_LOGGER = LoggerFactory.getLogger(BinlogSnapshotChangeEventSource.class.getName() + ".RowEstimate");
+    private static final Logger ROW_ESTIMATE_LOGGER = LoggerFactory.getLogger(LOGGER.getName() + ".RowEstimate");
     private static final Duration LOCK_HEARTBEAT_INTERVAL = Duration.ofSeconds(30);
 
     private final BinlogConnectorConfig connectorConfig;
@@ -368,6 +368,15 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
                 executorService.shutdownNow();
             }
         }
+
+        if (connectorConfig.isBinlogMetadataBasedSchema()) {
+            for (TableId tableId : snapshotContext.capturedTables) {
+                final Table table = databaseSchema.tableFor(tableId);
+                if (table != null) {
+                    databaseSchema.validateBinlogMetadataKey(table);
+                }
+            }
+        }
     }
 
     private void createSchemaEventsForTables(RelationalSnapshotContext<P, O> snapshotContext,
@@ -612,6 +621,20 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
     }
 
     @Override
+    protected void completed(SnapshotContext<P, O> snapshotContext) {
+        super.completed(snapshotContext);
+        releaseSnapshotState(snapshotContext);
+    }
+
+    // the bean registry keeps the context for the connector's lifetime
+    private void releaseSnapshotState(SnapshotContext<P, O> snapshotContext) {
+        final RelationalSnapshotContext<P, O> ctx = (RelationalSnapshotContext<P, O>) snapshotContext;
+        ctx.tables.clear();
+        ctx.capturedTables = Set.of();
+        ctx.capturedSchemaTables = Set.of();
+    }
+
+    @Override
     protected void createSchemaChangeEventsForTables(ChangeEventSourceContext sourceContext,
                                                      RelationalSnapshotContext<P, O> snapshotContext,
                                                      SnapshottingTask snapshottingTask)
@@ -643,6 +666,8 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
         }
         finally {
             schemaHistory.stopBuffering();
+            // the source outlives the snapshot
+            schemaEvents.clear();
         }
 
         // Make schema available for snapshot source
@@ -677,6 +702,13 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
         lastEventProcessor.accept(Function.identity());
 
         super.aborted(snapshotContext);
+        releaseSnapshotState(snapshotContext);
+    }
+
+    @Override
+    public void close() {
+        stopLockHeartbeat();
+        super.close();
     }
 
     private void startLockHeartbeat() {
